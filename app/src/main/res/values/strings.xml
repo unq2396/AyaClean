@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">QCleaner</string>
+    <string name="operation_tips_title">操作提示</string>
+    <string name="operation_tips_message">左右滑动：浏览照片\n点击照片：全屏预览\n向上滑动：加入垃圾箱\n垃圾箱：恢复或永久删除</string>
+    <string name="understood">知道了</string>
+</resources>

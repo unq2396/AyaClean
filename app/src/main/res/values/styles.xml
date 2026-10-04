@@ -1,0 +1,11 @@
+<resources>
+    <style name="Theme.QCleaner" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#FF5A5F</item>
+        <item name="android:statusBarColor">@color/qcleaner_background</item>
+        <item name="android:navigationBarColor">@color/qcleaner_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

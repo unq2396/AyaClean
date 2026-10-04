@@ -1,0 +1,8 @@
+.gradle/
+.gradle-home/
+build/
+**/build/
+local.properties
+*.iml
+.idea/
+qcleaner-debug.keystore
