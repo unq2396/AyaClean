@@ -14,15 +14,14 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.drawable.ColorDrawable
+import android.media.ExifInterface
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Size
 import android.util.LruCache
 import android.view.LayoutInflater
-import android.view.GestureDetector
 import android.view.MotionEvent
-import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
@@ -44,6 +43,8 @@ import com.google.android.material.card.MaterialCardView
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
+import com.davemorrissey.labs.subscaleview.ImageSource
+import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -60,6 +61,7 @@ class MainActivity : Activity() {
     private lateinit var monthHeader: View
     private lateinit var monthArrow: TextView
     private lateinit var headerLoading: ProgressBar
+    private lateinit var similarityButton: MaterialButton
     private lateinit var repository: MediaRepository
     private lateinit var trashStore: TrashStore
 
@@ -68,6 +70,9 @@ class MainActivity : Activity() {
     private var cleanMonth: Pair<Int, Int>? = null
     private var monthPickerExpanded = false
     private var completionLastPhoto: MediaItem? = null
+    private var similaritySession: SimilarDetectionSession? = null
+    private var similarityMode = false
+    private val similarityExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var currentIndex = 0
     private var mode = Mode.CLEAN
     private var lastAction: Action? = null
@@ -76,6 +81,7 @@ class MainActivity : Activity() {
     private var isAnimating = false
     private var isTabSwitchAnimating = false
     private var preserveCleanPage = false
+    private var similarityIndicatorX: Float? = null
     private var albumGrid: GridLayout? = null
     private var albumScroll: ScrollView? = null
     private var albumLoading: View? = null
@@ -110,7 +116,12 @@ class MainActivity : Activity() {
     private val deleteRequest = 41
 
     private enum class Mode { CLEAN, ALBUM, TRASH }
-    private data class Action(val item: MediaItem, val oldIndex: Int)
+    private data class Action(
+        val item: MediaItem,
+        val oldIndex: Int,
+        val similarityGroupIndex: Int? = null,
+        val similarPhoto: SimilarPhoto? = null
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -127,15 +138,38 @@ class MainActivity : Activity() {
         monthHeader = findViewById(R.id.month_header)
         monthArrow = findViewById(R.id.month_arrow)
         headerLoading = findViewById(R.id.header_loading)
+        similarityButton = findViewById(R.id.similarity_button)
         findViewById<MaterialButton>(R.id.hint_button).setOnClickListener {
             if (mode == Mode.ALBUM) showAlbumDatePicker() else showOperationTips()
         }
         monthHeader.setOnClickListener {
-            if (mode == Mode.CLEAN) {
+            if (mode == Mode.CLEAN && !similarityMode && headerLoading.visibility != View.VISIBLE) {
                 monthPickerExpanded = true
                 animateMonthArrow(true)
                 subtitle.text = cleanProgressText()
                 showCleanMonthPicker()
+            }
+        }
+        similarityButton.setOnClickListener {
+            if (similarityMode) {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("退出相似照片检测")
+                    .setMessage("退出后将返回普通清理模式，当前检测结果不会保留。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("退出") { _, _ ->
+                        similarityMode = false
+                        similaritySession = null
+                        photos = filteredCleanPhotos()
+                        currentIndex = currentIndex.coerceAtMost(photos.size)
+                        albumView = null
+                        similarityButton.backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+                        similarityButton.iconTint = ColorStateList.valueOf(Color.WHITE)
+                        similarityButton.visibility = View.VISIBLE
+                        renderClean()
+                    }
+                    .show()
+            } else if (mode == Mode.CLEAN) {
+                showSimilarityConfig()
             }
         }
         repository = MediaRepository(this)
@@ -165,7 +199,7 @@ class MainActivity : Activity() {
         isTabSwitchAnimating = true
         // 先更新标题，避免等待内容过渡和相册首批数据后标题才变化。
         title.text = when (target) {
-            Mode.CLEAN -> getString(R.string.app_name)
+            Mode.CLEAN -> if (similarityMode) "相似照片检测" else getString(R.string.app_name)
             Mode.ALBUM -> "相册"
             Mode.TRASH -> "垃圾箱"
         }
@@ -224,14 +258,18 @@ class MainActivity : Activity() {
         preserveCleanPage = false
         mode = Mode.CLEAN
         bottomNavigation.menu.findItem(R.id.nav_clean).isChecked = true
-        title.text = getString(R.string.app_name)
+        title.text = if (similarityMode) "相似照片检测" else getString(R.string.app_name)
         monthHeader.visibility = View.VISIBLE
-        monthArrow.visibility = View.VISIBLE
+        monthHeader.isEnabled = !similarityMode
+        monthArrow.visibility = if (similarityMode) View.GONE else View.VISIBLE
+        similarityButton.visibility = View.VISIBLE
         monthArrow.rotation = if (monthPickerExpanded) 90f else 0f
-        subtitle.text = cleanProgressText()
         configureHeaderAction(calendar = false)
         headerLoading.visibility = View.GONE
         if (oldContent == null) content.removeAllViews()
+        val previousSimilarityGroup = similaritySession?.groupIndex
+        syncSimilarityPosition()
+        subtitle.text = cleanProgressText()
 
         if (currentIndex >= photos.size) {
             content.removeAllViews()
@@ -245,6 +283,12 @@ class MainActivity : Activity() {
 
         val view = LayoutInflater.from(this).inflate(R.layout.view_clean, content, false)
         val item = photos[currentIndex]
+        if (similarityMode) {
+            bindSimilarityStrip(
+                view,
+                animateGroup = oldContent != null && previousSimilarityGroup != similaritySession?.groupIndex
+            )
+        }
         val stack = view.findViewById<FrameLayout>(R.id.photo_stack)
         val previousCard = LayoutInflater.from(this).inflate(R.layout.item_photo_card, stack, false)
         val currentCard = LayoutInflater.from(this).inflate(R.layout.item_photo_card, stack, false)
@@ -339,6 +383,7 @@ class MainActivity : Activity() {
                     }
                     true
                 }
+                MotionEvent.ACTION_POINTER_DOWN -> true
                 MotionEvent.ACTION_UP -> {
                     val deltaX = event.rawX - downX
                     val deltaY = event.rawY - downY
@@ -388,7 +433,127 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun showSimilarityConfig() {
+        val prefs = getPreferences(MODE_PRIVATE)
+        val savedTimeEnabled = prefs.getBoolean("similar_time_enabled", true)
+        val savedTimeMinutes = prefs.getInt("similar_time_minutes", 3).coerceIn(0, 60)
+        val savedPlaceEnabled = prefs.getBoolean("similar_place_enabled", true)
+        val savedPlaceMeters = prefs.getInt("similar_place_meters", 50).coerceIn(10, 100)
+        val savedThreshold = prefs.getInt("similar_threshold", 90).coerceIn(50, 95)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 12, 24, 12)
+        }
+        val timeSwitch = android.widget.Switch(this).apply { text = "启用时间范围检测"; isChecked = savedTimeEnabled }
+        val timeValue = TextView(this).apply { text = "时间范围：$savedTimeMinutes 分钟"; setTextColor(Color.WHITE) }
+        val timeSeek = android.widget.SeekBar(this).apply {
+            max = 60
+            progress = savedTimeMinutes
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: android.widget.SeekBar?, value: Int, fromUser: Boolean) { timeValue.text = "时间范围：$value 分钟" }
+                override fun onStartTrackingTouch(bar: android.widget.SeekBar?) = Unit
+                override fun onStopTrackingTouch(bar: android.widget.SeekBar?) = Unit
+            })
+        }
+        val placeSwitch = android.widget.Switch(this).apply { text = "启用地点范围检测"; isChecked = savedPlaceEnabled }
+        val placeValue = TextView(this).apply { text = "地点范围：$savedPlaceMeters 米"; setTextColor(Color.WHITE) }
+        val placeSeek = android.widget.SeekBar(this).apply {
+            max = 90
+            progress = savedPlaceMeters - 10
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: android.widget.SeekBar?, value: Int, fromUser: Boolean) { placeValue.text = "地点范围：${value + 10} 米" }
+                override fun onStartTrackingTouch(bar: android.widget.SeekBar?) = Unit
+                override fun onStopTrackingTouch(bar: android.widget.SeekBar?) = Unit
+            })
+        }
+        val thresholdValue = TextView(this).apply { text = "相似度阈值：$savedThreshold%"; setTextColor(Color.WHITE) }
+        val thresholdSeek = android.widget.SeekBar(this).apply {
+            max = 45
+            progress = savedThreshold - 50
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: android.widget.SeekBar?, value: Int, fromUser: Boolean) { thresholdValue.text = "相似度阈值：${50 + value}%" }
+                override fun onStartTrackingTouch(bar: android.widget.SeekBar?) = Unit
+                override fun onStopTrackingTouch(bar: android.widget.SeekBar?) = Unit
+            })
+        }
+        fun addSpaced(view: View, top: Int = 10) {
+            box.addView(view, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (top * resources.displayMetrics.density).toInt() })
+        }
+        fun indent(view: View) {
+            val inset = (24 * resources.displayMetrics.density).toInt()
+            view.setPadding(inset, view.paddingTop, view.paddingRight, view.paddingBottom)
+        }
+        listOf(timeValue, timeSeek, placeValue, placeSeek).forEach(::indent)
+        addSpaced(timeSwitch, 4); addSpaced(timeValue, 8); addSpaced(timeSeek, 2)
+        addSpaced(placeSwitch, 18); addSpaced(placeValue, 8); addSpaced(placeSeek, 2)
+        addSpaced(thresholdValue, 18); addSpaced(thresholdSeek, 2)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("相似照片检测")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("开始计算") { _, _ ->
+                prefs.edit()
+                    .putBoolean("similar_time_enabled", timeSwitch.isChecked)
+                    .putInt("similar_time_minutes", timeSeek.progress)
+                    .putBoolean("similar_place_enabled", placeSwitch.isChecked)
+                    .putInt("similar_place_meters", placeSeek.progress + 10)
+                    .putInt("similar_threshold", thresholdSeek.progress + 50)
+                    .apply()
+                startSimilarityDetection(
+                    if (timeSwitch.isChecked) timeSeek.progress else 0,
+                    if (placeSwitch.isChecked) placeSeek.progress + 10 else 0,
+                    50 + thresholdSeek.progress
+                )
+            }
+            .show()
+    }
+
+    private fun startSimilarityDetection(timeMinutes: Int, distanceMeters: Int, threshold: Int) {
+        val source = filteredCleanPhotos()
+        if (source.size < 2) {
+            showToast("当前范围内照片不足")
+            return
+        }
+        headerLoading.visibility = View.VISIBLE
+        similarityButton.visibility = View.GONE
+        monthHeader.isEnabled = false
+        monthArrow.visibility = View.GONE
+        title.text = "相似照片检测"
+        subtitle.text = "正在计算相似照片 0%"
+        similarityExecutor.execute {
+            val groups = SimilarityDetector(this).detect(source, timeMinutes, distanceMeters, threshold) { progress ->
+                runOnUiThread { if (mode == Mode.CLEAN) subtitle.text = "正在计算相似照片 $progress%" }
+            }
+                runOnUiThread {
+                    headerLoading.visibility = View.GONE
+                    similarityButton.visibility = View.VISIBLE
+                    monthHeader.isEnabled = true
+                    if (groups.isEmpty()) {
+                    monthHeader.isEnabled = true
+                    monthArrow.visibility = View.VISIBLE
+                    title.text = getString(R.string.app_name)
+                    showToast("没有找到相似照片")
+                    subtitle.text = cleanProgressText()
+                    } else {
+                        similaritySession = SimilarDetectionSession(selectedAlbumId, cleanMonth, timeMinutes, distanceMeters, threshold, groups.toMutableList())
+                        similarityMode = true
+                        photos = groups.flatMap { group -> group.photos.map { it.item } }
+                        currentIndex = 0
+                        completionLastPhoto = null
+                        similarityButton.backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+                        similarityButton.iconTint = ColorStateList.valueOf(0xFF4CAF50.toInt())
+                        renderClean()
+                        showToast("发现 ${groups.size} 组相似照片")
+                    }
+                }
+        }
+    }
+
     private fun filteredCleanPhotos(): List<MediaItem> {
+        if (similarityMode) return similaritySession?.groups?.flatMap { group -> group.photos.map { it.item } }.orEmpty()
         val selected = cleanMonth ?: return allAlbumPhotos
         return allAlbumPhotos.filter { item ->
             val calendar = Calendar.getInstance().apply { timeInMillis = item.dateTaken }
@@ -440,8 +605,124 @@ class MainActivity : Activity() {
     }
 
     private fun cleanProgressText(): String {
+        if (similarityMode) {
+            val session = similaritySession
+            if (session != null && session.groups.isNotEmpty()) {
+                val group = session.groups.getOrNull(session.groupIndex)
+                val scope = cleanMonth?.let { "${it.first}年${it.second + 1}月" } ?: "全部照片"
+                return "$scope 第${session.groupIndex + 1}/${session.groups.size}组 第${session.photoIndex + 1}/${group?.photos?.size ?: 0}张"
+            }
+        }
         val label = cleanMonth?.let { "${it.first}年${it.second + 1}月" } ?: "全部照片"
         return "$label ${progressText()}"
+    }
+
+    private fun syncSimilarityPosition() {
+        val session = similaritySession ?: return
+        if (session.groups.isEmpty() || photos.isEmpty()) return
+        val target = photos.getOrNull(currentIndex) ?: return
+        session.groups.forEachIndexed { groupIndex, group ->
+            val photoIndex = group.photos.indexOfFirst { it.item.uri == target.uri }
+            if (photoIndex >= 0) {
+                session.groupIndex = groupIndex
+                session.photoIndex = photoIndex
+                return
+            }
+        }
+    }
+
+    private fun bindSimilarityStrip(view: View, animateGroup: Boolean = false) {
+        val session = similaritySession ?: return
+        val group = session.groups.getOrNull(session.groupIndex) ?: return
+        val score = view.findViewById<TextView>(R.id.similarity_score)
+        val strip = view.findViewById<LinearLayout>(R.id.similarity_thumbnails)
+        val stripContainer = view.findViewById<FrameLayout>(R.id.similarity_strip_container)
+        val scroll = view.findViewById<android.widget.HorizontalScrollView>(R.id.similarity_thumbnails_scroll)
+        score.visibility = View.VISIBLE
+        scroll.visibility = View.VISIBLE
+        if (animateGroup) {
+            score.alpha = 0f
+            score.translationY = 8f
+            scroll.alpha = 0f
+            scroll.translationY = 8f
+            view.post {
+                score.animate().alpha(1f).translationY(0f).setDuration(180L)
+                    .setInterpolator(DecelerateInterpolator(1.3f)).start()
+                scroll.animate().alpha(1f).translationY(0f).setDuration(180L)
+                    .setInterpolator(DecelerateInterpolator(1.3f)).start()
+            }
+        }
+        score.text = if (group.photos.getOrNull(session.photoIndex)?.item?.uri?.toString() == group.baselineUri) {
+            "基准照片"
+        } else {
+            "相似度 ${group.photos.getOrNull(session.photoIndex)?.similarity ?: 0}%"
+        }
+        strip.removeAllViews()
+        val size = (resources.displayMetrics.density * 56).toInt()
+        group.photos.forEachIndexed { index, similar ->
+            val card = MaterialCardView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                    marginStart = (resources.displayMetrics.density * 3).toInt()
+                    marginEnd = (resources.displayMetrics.density * 3).toInt()
+                }
+                radius = 0f
+                strokeWidth = 1
+                strokeColor = Color.WHITE
+                setCardBackgroundColor(Color.BLACK)
+                setOnClickListener {
+                    session.groupIndex = session.groupIndex
+                    session.photoIndex = index
+                    currentIndex = photos.indexOfFirst { it.uri == similar.item.uri }.coerceAtLeast(0)
+                    renderClean()
+                }
+            }
+            val image = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; contentDescription = "相似照片" }
+            card.addView(image, FrameLayout.LayoutParams(-1, -1))
+            strip.addView(card)
+            loadThumbnailAsync(image, similar.item, size, size)
+        }
+        strip.post {
+            val margin = (resources.displayMetrics.density * 3).toInt()
+            val desiredWidth = group.photos.size * (size + margin * 2)
+            strip.layoutParams = strip.layoutParams.apply {
+                width = if (desiredWidth < scroll.width) scroll.width else android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+            }
+            strip.gravity = android.view.Gravity.CENTER
+            strip.requestLayout()
+            stripContainer.post {
+                val selected = strip.getChildAt(session.photoIndex)
+                if (selected != null) {
+                    val selectedLocation = IntArray(2)
+                    val containerLocation = IntArray(2)
+                    selected.getLocationOnScreen(selectedLocation)
+                    stripContainer.getLocationOnScreen(containerLocation)
+                    val targetX = (selectedLocation[0] - containerLocation[0]).toFloat()
+                    val targetY = selectedLocation[1] - containerLocation[1]
+                    val indicator = MaterialCardView(this).apply {
+                        layoutParams = FrameLayout.LayoutParams(selected.width, selected.height).apply {
+                            leftMargin = 0
+                            topMargin = targetY
+                        }
+                        radius = 0f
+                        strokeWidth = (resources.displayMetrics.density * 2).toInt()
+                        strokeColor = Color.rgb(255, 112, 112)
+                        setCardBackgroundColor(Color.TRANSPARENT)
+                        isClickable = false
+                        isFocusable = false
+                    }
+                    stripContainer.addView(indicator)
+                    val startX = similarityIndicatorX ?: targetX
+                    indicator.translationX = startX
+                    indicator.animate()
+                        .translationX(targetX)
+                        .setDuration(220L)
+                        .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0.8f, 0.2f, 1f))
+                        .start()
+                    similarityIndicatorX = targetX
+                    scroll.smoothScrollTo((selected.left - scroll.width / 2 + selected.width / 2).coerceAtLeast(0), 0)
+                }
+            }
+        }
     }
 
     private fun animateMonthArrow(expanded: Boolean) {
@@ -703,8 +984,14 @@ class MainActivity : Activity() {
         title.text = "相册"
         monthHeader.visibility = View.VISIBLE
         monthArrow.visibility = View.GONE
-        configureHeaderAction(calendar = true)
+        similarityButton.visibility = View.GONE
+        findViewById<MaterialButton>(R.id.hint_button).visibility = if (similarityMode) View.GONE else View.VISIBLE
+        configureHeaderAction(calendar = similarityMode.not())
         content.removeAllViews()
+        if (similarityMode) {
+            renderSimilarityAlbum()
+            return
+        }
         albumView?.let { cachedView ->
             content.addView(cachedView)
             syncAlbumCurrentPhoto()
@@ -753,6 +1040,72 @@ class MainActivity : Activity() {
         }
         content.addView(view)
         loadAlbumPage(session)
+    }
+
+    private fun renderSimilarityAlbum() {
+        val session = similaritySession ?: return
+        subtitle.text = "${session.groups.size} 组相似照片"
+        val view = LayoutInflater.from(this).inflate(R.layout.view_album, content, false)
+        albumView = view
+        val scroll = view.findViewById<ScrollView>(R.id.album_scroll)
+        albumScroll = scroll
+        scroll.overScrollMode = View.OVER_SCROLL_NEVER
+        view.findViewById<View>(R.id.album_selector_bar).visibility = View.GONE
+        val cellSize = resources.displayMetrics.widthPixels / 4
+        val oldGrid = view.findViewById<GridLayout>(R.id.album_grid)
+        val groupsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+            setPadding(0, 4, 0, 72)
+        }
+        scroll.removeView(oldGrid)
+        scroll.addView(groupsContainer)
+        albumGrid = null
+        var targetGroupView: View? = null
+        session.groups.forEachIndexed { groupIndex, group ->
+            val label = TextView(this).apply {
+                text = "第${groupIndex + 1}组"
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                setPadding(8, 18, 8, 10)
+            }
+            groupsContainer.addView(label, LinearLayout.LayoutParams(-1, -2))
+            if (groupIndex == session.groupIndex) targetGroupView = label
+            val groupGrid = GridLayout(this).apply {
+                columnCount = 4
+                useDefaultMargins = false
+                alignmentMode = GridLayout.ALIGN_MARGINS
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+            }
+            groupsContainer.addView(groupGrid)
+            group.photos.forEach { similar ->
+                val cell = LayoutInflater.from(this).inflate(R.layout.item_album, groupGrid, false)
+                val card = cell.findViewById<MaterialCardView>(R.id.album_item_card)
+                val image = cell.findViewById<ImageView>(R.id.album_item_image)
+                card.strokeWidth = if (similar.item.uri == photos.getOrNull(currentIndex)?.uri) 5 else 1
+                card.strokeColor = if (similar.item.uri == photos.getOrNull(currentIndex)?.uri) getColor(R.color.qcleaner_accent) else Color.WHITE
+                loadThumbnailAsync(image, similar.item, cellSize, cellSize)
+                card.setOnClickListener {
+                    session.groupIndex = groupIndex
+                    session.photoIndex = group.photos.indexOf(similar).coerceAtLeast(0)
+                    currentIndex = photos.indexOfFirst { it.uri == similar.item.uri }.coerceAtLeast(0)
+                    navigateToSimilarityPhoto()
+                }
+                val position = groupGrid.childCount
+                groupGrid.addView(cell, GridLayout.LayoutParams(
+                    GridLayout.spec(position / 4), GridLayout.spec(position % 4, 1, 1f)
+                ).apply { width = 0; height = cellSize })
+            }
+        }
+        scroll.post { targetGroupView?.let { scroll.scrollTo(0, it.top) } }
+        content.addView(view)
+    }
+
+    private fun navigateToSimilarityPhoto() {
+        switchTab(Mode.CLEAN) {
+            mode = Mode.CLEAN
+            renderClean()
+        }
     }
 
     private fun maybeLoadAlbumEdge(session: Int) {
@@ -1059,7 +1412,7 @@ class MainActivity : Activity() {
     private fun showPreview(item: MediaItem) {
         val dialog = Dialog(this)
         val preview = LayoutInflater.from(this).inflate(R.layout.dialog_preview, null)
-        val image = preview.findViewById<ImageView>(R.id.preview_image)
+        val image = preview.findViewById<SubsamplingScaleImageView>(R.id.preview_image)
         dialog.setContentView(preview)
         dialog.show()
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.BLACK))
@@ -1068,7 +1421,9 @@ class MainActivity : Activity() {
             android.view.WindowManager.LayoutParams.MATCH_PARENT,
             android.view.WindowManager.LayoutParams.MATCH_PARENT
         )
-        loadFullImageAsync(image, item, resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+        image.setMinimumScaleType(SubsamplingScaleImageView.SCALE_TYPE_CENTER_INSIDE)
+        image.setImage(ImageSource.uri(item.uri.toString()))
+        image.setOnClickListener { dialog.dismiss() }
 
         preview.findViewById<MaterialButton>(R.id.preview_exit).setOnClickListener { dialog.dismiss() }
         preview.findViewById<MaterialButton>(R.id.preview_info).setOnClickListener { showPhotoInfo(item) }
@@ -1086,17 +1441,69 @@ class MainActivity : Activity() {
     private fun showPhotoInfo(item: MediaItem) {
         val dialog = BottomSheetDialog(this)
         val view = LayoutInflater.from(this).inflate(R.layout.dialog_photo_info, null)
+        val infoText = view.findViewById<TextView>(R.id.info_text)
         val date = if (item.dateTaken > 0) {
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(item.dateTaken))
         } else "未知"
-        view.findViewById<TextView>(R.id.info_text).text = buildString {
+        val basicInfo = buildString {
             append("文件名：${item.name}\n")
             append("大小：${formatBytes(item.sizeBytes)}\n")
+            append("分辨率：${if (item.width > 0 && item.height > 0) "${item.width} × ${item.height}" else "未知"}\n")
             append("拍摄时间：$date\n")
-            append("Uri：${item.uri}")
+            append("\n正在读取 EXIF 信息…")
         }
+        infoText.text = basicInfo
         dialog.setContentView(view)
         dialog.show()
+        thumbnailExecutor.execute {
+            val exifInfo = readExifDetails(item.uri)
+            runOnUiThread {
+                if (dialog.isShowing) infoText.text = basicInfo.removeSuffix("\n正在读取 EXIF 信息…") + "\n\n" + exifInfo
+            }
+        }
+    }
+
+    private fun readExifDetails(uri: android.net.Uri): String = runCatching {
+        contentResolver.openInputStream(uri)?.use { input ->
+            val exif = ExifInterface(input)
+            fun value(tag: String): String = exif.getAttribute(tag)?.takeIf { it.isNotBlank() } ?: "未知"
+            val make = value(ExifInterface.TAG_MAKE)
+            val model = value(ExifInterface.TAG_MODEL)
+            val lens = exif.getAttribute("LensModel")
+                ?.takeIf { it.isNotBlank() }
+                ?: exif.getAttribute("LensMake")?.takeIf { it.isNotBlank() }
+                ?: "未知"
+            val fNumber = value(ExifInterface.TAG_F_NUMBER)
+            val exposure = value(ExifInterface.TAG_EXPOSURE_TIME)
+            val iso = exif.getAttribute("PhotographicSensitivity")
+                ?.takeIf { it.isNotBlank() }
+                ?: exif.getAttribute("ISOSpeedRatings")?.takeIf { it.isNotBlank() }
+                ?: "未知"
+            val focalLength = value(ExifInterface.TAG_FOCAL_LENGTH)
+            val flash = value(ExifInterface.TAG_FLASH)
+            val orientation = value(ExifInterface.TAG_ORIENTATION)
+            val location = readExifLocationText(exif)
+            buildString {
+                append("拍摄设备：${if (make == "未知") model else "$make $model"}\n")
+                append("镜头型号：$lens\n")
+                append("光圈：${if (fNumber == "未知") "未知" else "f/$fNumber"}\n")
+                append("快门：$exposure\n")
+                append("ISO：$iso\n")
+                append("焦距：$focalLength\n")
+                append("闪光灯：$flash\n")
+                append("方向：$orientation\n")
+                append("GPS：$location")
+            }
+        } ?: "EXIF 信息不可用"
+    }.getOrElse { "EXIF 信息不可用" }
+
+    private fun readExifLocationText(exif: ExifInterface): String {
+        val latitude = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE)
+        val longitude = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE)
+        if (latitude.isNullOrBlank() || longitude.isNullOrBlank()) return "未知"
+        val latRef = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE_REF).orEmpty()
+        val lonRef = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF).orEmpty()
+        return "${latitude.trim()} ${latRef.trim()}, ${longitude.trim()} ${lonRef.trim()}"
     }
 
     private fun openAlbumPicker() {
@@ -1154,6 +1561,7 @@ class MainActivity : Activity() {
         title.text = "垃圾箱"
         monthHeader.visibility = View.VISIBLE
         monthArrow.visibility = View.GONE
+        similarityButton.visibility = View.GONE
         configureHeaderAction(calendar = false)
         headerLoading.visibility = View.VISIBLE
         content.removeAllViews()
@@ -1182,13 +1590,14 @@ class MainActivity : Activity() {
         val list = view.findViewById<LinearLayout>(R.id.trash_list)
         pending.forEach { item ->
             val row = LayoutInflater.from(this).inflate(R.layout.item_trash, list, false)
-            row.findViewById<ImageView>(R.id.thumb).setImageURI(item.uri)
+            val thumb = row.findViewById<ImageView>(R.id.thumb)
+            val thumbSize = (72 * resources.displayMetrics.density).toInt()
+            loadThumbnailAsync(thumb, item, thumbSize, thumbSize)
             val displayName = if (item.name.length > 24) item.name.take(23) + "…" else item.name
             row.findViewById<TextView>(R.id.name).text = "$displayName\n${formatBytes(item.sizeBytes)}"
             row.setOnClickListener { showPreview(item) }
             row.findViewById<MaterialButton>(R.id.restore).setOnClickListener {
-                trashStore.remove(item.uri)
-                renderTrash()
+                restoreFromTrash(item)
                 showToast("已恢复照片")
             }
             list.addView(row)
@@ -1205,11 +1614,36 @@ class MainActivity : Activity() {
     }
 
     private fun moveToTrash(item: MediaItem) {
-        lastAction = Action(item, currentIndex)
+        val similarityGroupIndex = if (similarityMode) {
+            similaritySession?.groups?.indexOfFirst { group -> group.photos.any { it.item.uri == item.uri } }
+                ?.takeIf { it >= 0 }
+        } else null
+        val similarPhoto = if (similarityMode) {
+            similaritySession?.groups?.firstOrNull { group -> group.photos.any { it.item.uri == item.uri } }
+                ?.photos?.firstOrNull { it.item.uri == item.uri }
+        } else null
+        lastAction = Action(item, currentIndex, similarityGroupIndex, similarPhoto)
         trashStore.add(item.uri)
         allAlbumPhotos = allAlbumPhotos.filterNot { it.uri == item.uri }
-        photos = photos.filterNot { it.uri == item.uri }
-        currentIndex = currentIndex.coerceAtMost(photos.size)
+        if (similarityMode) {
+            val session = similaritySession
+            if (session != null) {
+                session.groups.forEach { group -> group.photos.removeAll { it.item.uri == item.uri } }
+                session.groups.removeAll { it.photos.isEmpty() }
+                session.groups.forEachIndexed { index, group ->
+                    if (group.id != index + 1) session.groups[index] = group.copy(id = index + 1)
+                }
+                photos = session.groups.flatMap { group -> group.photos.map { it.item } }
+            } else photos = emptyList()
+        } else {
+            photos = photos.filterNot { it.uri == item.uri }
+        }
+        currentIndex = if (similarityMode) {
+            currentIndex.coerceAtMost((photos.size - 1).coerceAtLeast(0))
+        } else {
+            currentIndex.coerceAtMost(photos.size)
+        }
+        syncSimilarityPosition()
         renderClean()
     }
 
@@ -1218,10 +1652,41 @@ class MainActivity : Activity() {
         trashStore.remove(action.item.uri)
         allAlbumPhotos = repository.queryImages(bucketId = selectedAlbumId)
             .filterNot { it.uri.toString() in trashStore.load() }
-        photos = filteredCleanPhotos()
-        currentIndex = action.oldIndex
+        if (similarityMode && action.similarPhoto != null) {
+            val session = similaritySession
+            if (session != null) {
+                val groupIndex = action.similarityGroupIndex ?: session.groups.size
+                val group = session.groups.getOrNull(groupIndex)
+                if (group != null) group.photos.add(action.similarPhoto)
+                else session.groups.add(
+                    SimilarPhotoGroup(groupIndex + 1, mutableListOf(action.similarPhoto), action.item.uri.toString())
+                )
+                session.groups.forEachIndexed { index, item ->
+                    if (item.id != index + 1) session.groups[index] = item.copy(id = index + 1)
+                }
+            }
+            photos = filteredCleanPhotos()
+            currentIndex = photos.indexOfFirst { it.uri == action.item.uri }.coerceAtLeast(0)
+        } else {
+            photos = filteredCleanPhotos()
+            currentIndex = action.oldIndex
+        }
+        albumView = null
         lastAction = null
-        renderClean()
+        renderCurrent()
+    }
+
+    private fun restoreFromTrash(item: MediaItem) {
+        trashStore.remove(item.uri)
+        if (similarityMode && lastAction?.item?.uri == item.uri) {
+            undo()
+            return
+        }
+        allAlbumPhotos = repository.queryImages(bucketId = selectedAlbumId)
+            .filterNot { it.uri.toString() in trashStore.load() }
+        photos = filteredCleanPhotos()
+        albumView = null
+        renderCurrent()
     }
 
     private fun progressText(): String {
@@ -1376,6 +1841,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         thumbnailExecutor.shutdownNow()
         fullImageExecutor.shutdownNow()
+        similarityExecutor.shutdownNow()
         super.onDestroy()
     }
 }

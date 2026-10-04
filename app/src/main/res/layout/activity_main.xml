@@ -65,6 +65,22 @@
                 android:indeterminateTint="@android:color/white"
                 android:visibility="gone" />
             <com.google.android.material.button.MaterialButton
+                android:id="@+id/similarity_button"
+                style="@style/Widget.Material3.Button"
+                android:layout_width="35dp"
+                android:layout_height="35dp"
+                android:layout_marginEnd="8dp"
+                android:contentDescription="相似照片检测"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:padding="0dp"
+                app:icon="@drawable/ic_similarity"
+                app:iconSize="25dp"
+                app:iconTint="@android:color/white"
+                app:backgroundTint="@android:color/transparent" />
+            <com.google.android.material.button.MaterialButton
                 android:id="@+id/hint_button"
                 style="@style/Widget.Material3.Button"
                 android:layout_width="23dp"

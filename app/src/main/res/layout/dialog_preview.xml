@@ -33,13 +33,13 @@
                 android:text="信息"
                 android:textColor="@android:color/white" />
         </FrameLayout>
-        <com.qcleaner.ZoomImageView
+        <com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
             android:id="@+id/preview_image"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1"
             android:background="@color/qcleaner_background"
             android:contentDescription="图片预览"
-            android:scaleType="fitCenter" />
+            android:scaleType="centerInside" />
     </LinearLayout>
 </FrameLayout>

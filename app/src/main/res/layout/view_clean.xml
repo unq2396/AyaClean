@@ -10,6 +10,36 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:layout_marginBottom="12dp" />
+    <TextView
+        android:id="@+id/similarity_score"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="0dp"
+        android:layout_marginBottom="4dp"
+        android:gravity="center"
+        android:textColor="@android:color/white"
+        android:textSize="13sp"
+        android:visibility="gone" />
+    <HorizontalScrollView
+        android:id="@+id/similarity_thumbnails_scroll"
+        android:layout_width="match_parent"
+        android:layout_height="64dp"
+        android:layout_marginBottom="8dp"
+        android:fillViewport="false"
+        android:scrollbars="none"
+        android:visibility="gone">
+        <FrameLayout
+            android:id="@+id/similarity_strip_container"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent">
+            <LinearLayout
+                android:id="@+id/similarity_thumbnails"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:gravity="center_vertical"
+                android:orientation="horizontal" />
+        </FrameLayout>
+    </HorizontalScrollView>
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

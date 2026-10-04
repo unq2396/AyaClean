@@ -11,7 +11,9 @@ data class MediaItem(
     val width: Int = 0,
     val height: Int = 0,
     val bucketId: String? = null,
-    val bucketName: String? = null
+    val bucketName: String? = null,
+    val latitude: Double? = null,
+    val longitude: Double? = null
 )
 
 data class PhotoAlbum(

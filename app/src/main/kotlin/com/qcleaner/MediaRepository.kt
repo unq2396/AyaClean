@@ -28,7 +28,9 @@ class MediaRepository(private val context: Context) {
             MediaStore.Images.Media.WIDTH,
             MediaStore.Images.Media.HEIGHT,
             MediaStore.Images.Media.BUCKET_ID,
-            MediaStore.Images.Media.BUCKET_DISPLAY_NAME
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Images.Media.LATITUDE,
+            MediaStore.Images.Media.LONGITUDE
         )
         val projection = if (Build.VERSION.SDK_INT >= 30) {
             baseProjection + arrayOf(MediaStore.Images.Media.IS_PENDING, MediaStore.Images.Media.IS_TRASHED)
@@ -90,6 +92,8 @@ class MediaRepository(private val context: Context) {
             val heightColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
             val bucketIdColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_ID)
             val bucketNameColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+            val latitudeColumn = cursor.getColumnIndex(MediaStore.Images.Media.LATITUDE)
+            val longitudeColumn = cursor.getColumnIndex(MediaStore.Images.Media.LONGITUDE)
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idColumn)
                 result += MediaItem(
@@ -101,7 +105,9 @@ class MediaRepository(private val context: Context) {
                     width = cursor.getInt(widthColumn),
                     height = cursor.getInt(heightColumn),
                     bucketId = cursor.getString(bucketIdColumn),
-                    bucketName = cursor.getString(bucketNameColumn)
+                    bucketName = cursor.getString(bucketNameColumn),
+                    latitude = latitudeColumn.takeIf { it >= 0 && !cursor.isNull(it) }?.let(cursor::getDouble),
+                    longitude = longitudeColumn.takeIf { it >= 0 && !cursor.isNull(it) }?.let(cursor::getDouble)
                 )
             }
         }
