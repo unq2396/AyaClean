@@ -6,3 +6,5 @@ local.properties
 *.iml
 .idea/
 qcleaner-debug.keystore
+current-screen.png
+current-album-screen.png

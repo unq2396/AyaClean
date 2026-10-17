@@ -9,9 +9,10 @@
     android:paddingEnd="20dp"
     android:paddingBottom="24dp">
     <TextView
+        android:id="@+id/album_picker_title"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="选择相册"
+        android:text="选择要移动到的相册"
         android:textColor="@android:color/white"
         android:textSize="20sp"
         android:textStyle="bold" />

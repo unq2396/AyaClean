@@ -4,19 +4,27 @@ import android.Manifest
 import android.app.Activity
 import android.app.Dialog
 import android.app.DatePickerDialog
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.animation.AnimatorListenerAdapter
 import android.animation.AnimatorSet
+import android.animation.LayoutTransition
 import android.animation.ObjectAnimator
 import android.content.Intent
+import android.database.ContentObserver
 import android.content.res.ColorStateList
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
 import android.graphics.drawable.ColorDrawable
 import android.media.ExifInterface
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
 import android.provider.MediaStore
 import android.util.Size
 import android.util.LruCache
@@ -25,6 +33,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.GridLayout
 import android.widget.ImageView
@@ -37,12 +46,15 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.davemorrissey.labs.subscaleview.ImageSource
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import java.text.SimpleDateFormat
@@ -51,6 +63,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
     private lateinit var root: View
@@ -64,15 +77,22 @@ class MainActivity : Activity() {
     private lateinit var similarityButton: MaterialButton
     private lateinit var repository: MediaRepository
     private lateinit var trashStore: TrashStore
+    private lateinit var hashCache: PhotoHashCache
 
     private var photos = emptyList<MediaItem>()
     private var allAlbumPhotos = emptyList<MediaItem>()
+    private var cleanYear: Int? = null
     private var cleanMonth: Pair<Int, Int>? = null
     private var monthPickerExpanded = false
     private var completionLastPhoto: MediaItem? = null
     private var similaritySession: SimilarDetectionSession? = null
-    private var similarityMode = false
+    @Volatile private var similarityMode = false
     private val similarityExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val cacheExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val cacheBuildRunning = AtomicBoolean(false)
+    @Volatile private var cacheBuildCancelled = false
+    private val cacheNotificationId = 2001
+    private val cacheNotificationChannel = "qcleaner_cache_build"
     private var currentIndex = 0
     private var mode = Mode.CLEAN
     private var lastAction: Action? = null
@@ -97,11 +117,29 @@ class MainActivity : Activity() {
     private var albumUserTouching = false
     private var albumSession = 0
     private var albumTargetUri: String? = null
+    private var similarityAlbumTargetGroup: View? = null
+    private var similarityAlbumGroupsContainer: LinearLayout? = null
+    private var similarityAlbumLoadedGroups = 0
+    private var similarityAlbumLoading = false
+    private var similarityAlbumRenderSession = 0
+    private var settingsView: View? = null
     private val albumItems = mutableListOf<MediaItem>()
     private var albumView: View? = null
+    private var albumSelectionMode = false
+    private val selectedAlbumUris = linkedSetOf<String>()
+    private var albumSelectionDragging = false
+    private var albumSelectionDragValue: Boolean? = null
+    private var albumSelectionDragStartIndex: Int? = null
+    private var albumSelectionDragOriginal = emptySet<String>()
+    private var albumSelectionDragStartRawX = 0f
+    private var albumSelectionDragStartRawY = 0f
+    private var albumSelectionGestureAxis = 0 // 0=未锁定，1=横向选择，-1=竖向滚动
+    private var albumSelectionDownRawX = 0f
+    private var albumSelectionDownRawY = 0f
     private var trashSession = 0
     private var selectedAlbumId: String? = null
     private var selectedAlbumName = "全部照片"
+    private var browseStateRestored = false
     private val albumPageSize = 48
     private val thumbnailExecutor: ExecutorService = Executors.newFixedThreadPool(3)
     private val fullImageExecutor: ExecutorService = Executors.newFixedThreadPool(2)
@@ -111,11 +149,25 @@ class MainActivity : Activity() {
     private val fullImageCache = object : LruCache<String, android.graphics.Bitmap>(48 * 1024) {
         override fun sizeOf(key: String, value: android.graphics.Bitmap): Int = value.byteCount / 1024
     }
+    private val exifOrientationCache = object : LruCache<String, Int>(512) {}
 
     private val permissionRequest = 40
     private val deleteRequest = 41
+    private val notificationPermissionRequest = 42
+    private val mediaLocationPermissionRequest = 43
+    private val moveRequest = 44
+    private var startupPermissionFlow = false
+    private var startupPhotoRequested = false
+    private var pendingDeleteUris = emptyList<android.net.Uri>()
+    private var pendingDeleteBytes = 0L
+    private var pendingMoveItems = emptyList<MediaItem>()
+    private var pendingMoveRelativePath: String? = null
+    private var pendingMoveFromClean = false
+    private val mediaStoreHandler = Handler(Looper.getMainLooper())
+    private var mediaStoreObserver: ContentObserver? = null
+    private var mediaStoreRefreshPending = false
 
-    private enum class Mode { CLEAN, ALBUM, TRASH }
+    private enum class Mode { CLEAN, ALBUM, TRASH, SETTINGS }
     private data class Action(
         val item: MediaItem,
         val oldIndex: Int,
@@ -139,8 +191,12 @@ class MainActivity : Activity() {
         monthArrow = findViewById(R.id.month_arrow)
         headerLoading = findViewById(R.id.header_loading)
         similarityButton = findViewById(R.id.similarity_button)
+        findViewById<MaterialButton>(R.id.album_move_button).setOnClickListener { showMoveAlbumPicker() }
+        findViewById<MaterialButton>(R.id.album_delete_button).setOnClickListener { deleteSelectedAlbumPhotos() }
+        findViewById<MaterialButton>(R.id.album_cancel_button).setOnClickListener { exitAlbumSelectionMode() }
         findViewById<MaterialButton>(R.id.hint_button).setOnClickListener {
-            if (mode == Mode.ALBUM) showAlbumDatePicker() else showOperationTips()
+            if (mode == Mode.CLEAN) photos.getOrNull(currentIndex)?.let(::showPhotoInfo)
+            else if (mode == Mode.ALBUM && !similarityMode) showAlbumDatePicker()
         }
         monthHeader.setOnClickListener {
             if (mode == Mode.CLEAN && !similarityMode && headerLoading.visibility != View.VISIBLE) {
@@ -161,7 +217,7 @@ class MainActivity : Activity() {
                         similaritySession = null
                         photos = filteredCleanPhotos()
                         currentIndex = currentIndex.coerceAtMost(photos.size)
-                        albumView = null
+                        invalidateAlbumCache()
                         similarityButton.backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
                         similarityButton.iconTint = ColorStateList.valueOf(Color.WHITE)
                         similarityButton.visibility = View.VISIBLE
@@ -174,6 +230,7 @@ class MainActivity : Activity() {
         }
         repository = MediaRepository(this)
         trashStore = TrashStore(this)
+        hashCache = PhotoHashCache(this)
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -187,11 +244,93 @@ class MainActivity : Activity() {
                 R.id.nav_clean -> { switchTab(Mode.CLEAN) { renderClean() }; true }
                 R.id.nav_album -> { switchTab(Mode.ALBUM) { renderAlbum() }; true }
                 R.id.nav_trash -> { switchTab(Mode.TRASH) { renderTrash() }; true }
+                R.id.nav_settings -> { switchTab(Mode.SETTINGS) { renderSettings() }; true }
                 else -> false
             }
         }
 
-        if (hasPhotoPermission()) refresh() else requestPhotoPermission()
+        val permissionPrefs = getPreferences(MODE_PRIVATE)
+        if (!permissionPrefs.getBoolean("startup_permissions_requested", false)) {
+            startupPermissionFlow = true
+            requestNextStartupPermission()
+        } else if (hasPhotoPermission()) {
+            refresh()
+        } else {
+            requestPhotoPermission()
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (mediaStoreObserver == null) {
+            mediaStoreObserver = object : ContentObserver(mediaStoreHandler) {
+                override fun onChange(selfChange: Boolean, uri: android.net.Uri?) {
+                    super.onChange(selfChange, uri)
+                    scheduleMediaStoreRefresh()
+                }
+            }
+            contentResolver.registerContentObserver(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                true,
+                mediaStoreObserver!!
+            )
+        }
+    }
+
+    override fun onStop() {
+        mediaStoreRefreshPending = false
+        mediaStoreHandler.removeCallbacks(mediaStoreRefreshRunnable)
+        mediaStoreObserver?.let(contentResolver::unregisterContentObserver)
+        mediaStoreObserver = null
+        super.onStop()
+    }
+
+    private val mediaStoreRefreshRunnable = Runnable {
+        mediaStoreRefreshPending = false
+        if (!isFinishing && hasPhotoPermission() && !similarityMode) refreshMediaStoreSnapshot()
+    }
+
+    private fun scheduleMediaStoreRefresh() {
+        if (mediaStoreRefreshPending || !hasPhotoPermission()) return
+        mediaStoreRefreshPending = true
+        mediaStoreHandler.removeCallbacks(mediaStoreRefreshRunnable)
+        // Gallery apps often emit several notifications for one operation.
+        mediaStoreHandler.postDelayed(mediaStoreRefreshRunnable, 450L)
+    }
+
+    private fun refreshMediaStoreSnapshot() {
+        val modeAtRequest = mode
+        val currentUri = photos.getOrNull(currentIndex)?.uri?.toString()
+        Thread {
+            val trash = trashStore.load()
+            var albumId = selectedAlbumId
+            var albumName = selectedAlbumName
+            var latest = repository.queryImages(bucketId = albumId)
+                .filterNot { it.uri.toString() in trash }
+            if (albumId != null && latest.isEmpty()) {
+                albumId = null
+                albumName = "全部照片"
+                latest = repository.queryImages(bucketId = null)
+                    .filterNot { it.uri.toString() in trash }
+            }
+            runOnUiThread {
+                if (isFinishing || mode != modeAtRequest || similarityMode) return@runOnUiThread
+                selectedAlbumId = albumId
+                selectedAlbumName = albumName
+                invalidateAlbumCache()
+                allAlbumPhotos = latest
+                photos = filteredCleanPhotos()
+                currentIndex = currentUri?.let { uri ->
+                    photos.indexOfFirst { it.uri.toString() == uri }.takeIf { it >= 0 }
+                } ?: currentIndex.coerceAtMost(photos.size)
+                when (mode) {
+                    Mode.CLEAN -> renderClean()
+                    Mode.ALBUM -> renderAlbum()
+                    Mode.TRASH -> renderTrash()
+                    Mode.SETTINGS -> renderSettings()
+                }
+            }
+        }.start()
     }
 
     private fun switchTab(target: Mode, render: () -> Unit) {
@@ -202,6 +341,7 @@ class MainActivity : Activity() {
             Mode.CLEAN -> if (similarityMode) "相似照片检测" else getString(R.string.app_name)
             Mode.ALBUM -> "相册"
             Mode.TRASH -> "垃圾箱"
+            Mode.SETTINGS -> "设置"
         }
         content.animate()
             .alpha(0f)
@@ -231,18 +371,219 @@ class MainActivity : Activity() {
         requestPermissions(arrayOf(permission), permissionRequest)
     }
 
+    private fun refreshWithMediaLocationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.ACCESS_MEDIA_LOCATION), mediaLocationPermissionRequest)
+        } else {
+            refresh()
+        }
+    }
+
+    private fun requestNextStartupPermission() {
+        if (!startupPhotoRequested && !hasPhotoPermission()) {
+            startupPhotoRequested = true
+            requestPhotoPermission()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.ACCESS_MEDIA_LOCATION), mediaLocationPermissionRequest)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), notificationPermissionRequest)
+            return
+        }
+        finishStartupPermissionFlow()
+    }
+
+    private fun finishStartupPermissionFlow() {
+        getPreferences(MODE_PRIVATE).edit()
+            .putBoolean("startup_permissions_requested", true)
+            .apply()
+        startupPermissionFlow = false
+        if (hasPhotoPermission()) refresh() else showMessage("QCleaner 需要照片访问权限")
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == permissionRequest && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) refresh()
-        else showMessage("QCleaner 需要照片访问权限")
+        if (requestCode == permissionRequest) {
+            if (startupPermissionFlow) requestNextStartupPermission()
+            else if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) refreshWithMediaLocationPermission()
+            else showMessage("QCleaner 需要照片访问权限")
+        } else if (requestCode == mediaLocationPermissionRequest) {
+            if (startupPermissionFlow) requestNextStartupPermission() else refresh()
+        }
+        else if (requestCode == notificationPermissionRequest) {
+            if (startupPermissionFlow) requestNextStartupPermission()
+            else if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) maybeStartBackgroundCacheBuild()
+        }
     }
 
     private fun refresh() {
-        allAlbumPhotos = repository.queryImages(bucketId = selectedAlbumId)
-            .filterNot { it.uri.toString() in trashStore.load() }
-        photos = filteredCleanPhotos()
+        invalidateAlbumCache()
+        if (!browseStateRestored) {
+            browseStateRestored = true
+            restoreBrowseState()
+        } else {
+            allAlbumPhotos = repository.queryImages(bucketId = selectedAlbumId)
+                .filterNot { it.uri.toString() in trashStore.load() }
+            photos = filteredCleanPhotos()
+        }
         currentIndex = currentIndex.coerceIn(0, photos.size)
         renderCurrent()
+        maybeStartBackgroundCacheBuild()
+    }
+
+    private fun restoreBrowseState() {
+        val prefs = getPreferences(MODE_PRIVATE)
+        val savedAlbumId = prefs.getString("browse_album_id", null)
+        val savedPhotoUri = prefs.getString("browse_photo_uri", null)
+        val trash = trashStore.load()
+
+        if (savedAlbumId != null) {
+            val savedAlbumPhotos = repository.queryImages(bucketId = savedAlbumId)
+                .filterNot { it.uri.toString() in trash }
+            if (savedAlbumPhotos.isNotEmpty()) {
+                selectedAlbumId = savedAlbumId
+                selectedAlbumName = savedAlbumPhotos.firstOrNull()?.bucketName
+                    ?: prefs.getString("browse_album_name", "全部照片").orEmpty()
+                allAlbumPhotos = savedAlbumPhotos
+                photos = filteredCleanPhotos()
+                currentIndex = savedPhotoUri?.let { uri ->
+                    photos.indexOfFirst { it.uri.toString() == uri }.takeIf { it >= 0 }
+                } ?: 0
+                return
+            }
+            // 原相册已没有照片，回退到全部照片并定位最新一张。
+            selectedAlbumId = null
+            selectedAlbumName = "全部照片"
+        }
+
+        allAlbumPhotos = repository.queryImages(bucketId = null)
+            .filterNot { it.uri.toString() in trash }
+        photos = filteredCleanPhotos()
+        currentIndex = 0
+    }
+
+    private fun saveBrowseState() {
+        val editor = getPreferences(MODE_PRIVATE).edit()
+        if (selectedAlbumId == null) editor.remove("browse_album_id")
+        else editor.putString("browse_album_id", selectedAlbumId)
+        editor.putString("browse_album_name", selectedAlbumName)
+        photos.getOrNull(currentIndex)?.let {
+            editor.putString("browse_photo_uri", it.uri.toString())
+        } ?: editor.remove("browse_photo_uri")
+        editor.apply()
+    }
+
+    private fun invalidateAlbumCache() {
+        albumView = null
+        albumGrid = null
+        albumScroll = null
+        albumItems.clear()
+        albumTargetUri = null
+        similarityAlbumTargetGroup = null
+        similarityAlbumGroupsContainer = null
+        similarityAlbumLoadedGroups = 0
+        similarityAlbumLoading = false
+        similarityAlbumRenderSession = 0
+        albumSession++
+    }
+
+    private fun maybeStartBackgroundCacheBuild(showCompletionToast: Boolean = false) {
+        if (!getPreferences(MODE_PRIVATE).getBoolean("background_cache_enabled", false)) return
+        if (similarityMode || headerLoading.visibility == View.VISIBLE || !hasPhotoPermission()) return
+        if (!cacheBuildRunning.compareAndSet(false, true)) return
+        cacheBuildCancelled = false
+        runOnUiThread { setCacheActionButtonsEnabled(false) }
+        cacheExecutor.execute {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            var notificationShown = false
+            var completed = false
+            try {
+                val trash = trashStore.load()
+                val pending = repository.queryImages()
+                    .filterNot { it.uri.toString() in trash }
+                    .filter { hashCache.getValidHash(it) == null }
+                if (pending.isEmpty()) {
+                    if (showCompletionToast) runOnUiThread { showToast("缓存已是最新") }
+                    return@execute
+                }
+                notificationShown = true
+                updateCacheNotification(0, pending.size)
+                for ((index, item) in pending.withIndex()) {
+                    if (cacheBuildCancelled || similarityMode) break
+                    if (hashCache.getValidHash(item) == null) {
+                        hashCache.put(item, hashCache.calculateHash(item))
+                    }
+                    updateCacheNotification(index + 1, pending.size)
+                    // 给前台交互让出一点时间，避免持续读取缩略图影响滑动。
+                    Thread.sleep(10L)
+                }
+                completed = !cacheBuildCancelled && !similarityMode
+            } catch (_: Throwable) {
+                // 缓存属于可重建数据，单张损坏或读取失败不应影响主流程。
+            } finally {
+                cacheBuildRunning.set(false)
+                if (notificationShown) cancelCacheNotification()
+                runOnUiThread { setCacheActionButtonsEnabled(true) }
+                if (showCompletionToast && completed) runOnUiThread { showToast("缓存刷新完成") }
+            }
+        }
+    }
+
+    private fun stopBackgroundCacheBuild() {
+        cacheBuildCancelled = true
+        cancelCacheNotification()
+    }
+
+    private fun ensureCacheNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    cacheNotificationChannel,
+                    "后台缓存构建",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply { description = "QCleaner 后台生成照片相似检测缓存" }
+            )
+        }
+    }
+
+    private fun updateCacheNotification(done: Int, total: Int) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        ensureCacheNotificationChannel()
+        val percent = (done * 100 / total.coerceAtLeast(1)).coerceIn(0, 100)
+        val notification = NotificationCompat.Builder(this, cacheNotificationChannel)
+            .setSmallIcon(R.drawable.ic_similarity)
+            .setContentTitle("QCleaner 正在构建缓存")
+            .setContentText("$done/$total 张 · $percent%")
+            .setProgress(total, done, false)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+        NotificationManagerCompat.from(this).notify(cacheNotificationId, notification)
+    }
+
+    private fun cancelCacheNotification() {
+        NotificationManagerCompat.from(this).cancel(cacheNotificationId)
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), notificationPermissionRequest)
+        }
     }
 
     private fun renderCurrent() {
@@ -250,13 +591,22 @@ class MainActivity : Activity() {
             Mode.CLEAN -> renderClean()
             Mode.ALBUM -> renderAlbum()
             Mode.TRASH -> renderTrash()
+            Mode.SETTINGS -> renderSettings()
         }
     }
 
     private fun renderClean() {
+        albumSelectionMode = false
+        selectedAlbumUris.clear()
+        bottomNavigation.visibility = View.VISIBLE
+        content.setPadding(
+            (24 * resources.displayMetrics.density).toInt(), 0,
+            (24 * resources.displayMetrics.density).toInt(), 0
+        )
         val oldContent = if (preserveCleanPage && mode == Mode.CLEAN) content.getChildAt(0) else null
         preserveCleanPage = false
         mode = Mode.CLEAN
+        saveBrowseState()
         bottomNavigation.menu.findItem(R.id.nav_clean).isChecked = true
         title.text = if (similarityMode) "相似照片检测" else getString(R.string.app_name)
         monthHeader.visibility = View.VISIBLE
@@ -265,6 +615,7 @@ class MainActivity : Activity() {
         similarityButton.visibility = View.VISIBLE
         monthArrow.rotation = if (monthPickerExpanded) 90f else 0f
         configureHeaderAction(calendar = false)
+        findViewById<MaterialButton>(R.id.hint_button).visibility = View.VISIBLE
         headerLoading.visibility = View.GONE
         if (oldContent == null) content.removeAllViews()
         val previousSimilarityGroup = similaritySession?.groupIndex
@@ -289,17 +640,18 @@ class MainActivity : Activity() {
                 animateGroup = oldContent != null && previousSimilarityGroup != similaritySession?.groupIndex
             )
         }
+        updateAlbumSelectionLayout()
         val stack = view.findViewById<FrameLayout>(R.id.photo_stack)
         val previousCard = LayoutInflater.from(this).inflate(R.layout.item_photo_card, stack, false)
         val currentCard = LayoutInflater.from(this).inflate(R.layout.item_photo_card, stack, false)
         val nextCard = LayoutInflater.from(this).inflate(R.layout.item_photo_card, stack, false)
         val previous = photos.getOrNull(currentIndex - 1)
         val next = photos.getOrNull(currentIndex + 1)
+        listOfNotNull(previous, item, next).forEach(::cacheExifOrientation)
         val previousImage = previousCard.findViewById<ImageView>(R.id.photo_image)
         val currentImage = currentCard.findViewById<ImageView>(R.id.photo_image)
         val nextImage = nextCard.findViewById<ImageView>(R.id.photo_image)
         previous?.let { fullImageCache.get(it.uri.toString())?.let(previousImage::setImageBitmap) }
-        fullImageCache.get(item.uri.toString())?.let(currentImage::setImageBitmap)
         next?.let { fullImageCache.get(it.uri.toString())?.let(nextImage::setImageBitmap) }
         // 所有卡片先隐藏，等待比例、圆角容器尺寸和离屏位置初始化完成后再显示，避免出现矩形闪帧。
         previousCard.visibility = View.INVISIBLE
@@ -328,16 +680,16 @@ class MainActivity : Activity() {
                 }
             }
         }
-        val undo = view.findViewById<MaterialButton>(R.id.undo_button)
+        val moveCurrentButton = view.findViewById<MaterialButton>(R.id.move_current_button)
         val previousButton = view.findViewById<MaterialButton>(R.id.previous_button)
         val trashCurrentButton = view.findViewById<MaterialButton>(R.id.trash_current_button)
         val shareButton = view.findViewById<MaterialButton>(R.id.share_button)
         val nextButton = view.findViewById<MaterialButton>(R.id.next_button)
-        undo.isEnabled = lastAction != null
         previousButton.isEnabled = previous != null
         nextButton.isEnabled = true
         trashCurrentButton.isEnabled = true
-        undo.setOnClickListener { undo() }
+        moveCurrentButton.isEnabled = true
+        moveCurrentButton.setOnClickListener { showMoveAlbumPicker(listOf(item)) }
         trashCurrentButton.setOnClickListener {
             if (!isAnimating) animateSwipe(currentCard, Swipe.UP) { moveToTrash(item) }
         }
@@ -383,19 +735,22 @@ class MainActivity : Activity() {
                     }
                     true
                 }
-                MotionEvent.ACTION_POINTER_DOWN -> true
                 MotionEvent.ACTION_UP -> {
                     val deltaX = event.rawX - downX
                     val deltaY = event.rawY - downY
                     if (kotlin.math.abs(deltaY) > kotlin.math.abs(deltaX) && deltaY < -100f) {
                         animateSwipe(currentCard, Swipe.UP) { moveToTrash(item) }
                     } else if (kotlin.math.abs(deltaX) > 100f) {
-                        if (currentIndex == photos.lastIndex) {
-                            completeFromLast(item, currentCard)
+                        if (currentIndex == photos.lastIndex && deltaX < 0f && previous != null && imageReady(previousImage, previous)) {
+                            // 最后一张左划返回上一张，避免被完成分支拦截。
+                            animateHorizontalSwipe(currentCard, previousCard, Swipe.LEFT, stack.width) { preserveCleanPage = true; currentIndex--; renderClean() }
                         } else if (deltaX < 0f && currentIndex < photos.lastIndex && next != null && imageReady(nextImage, next)) {
                             animateHorizontalSwipe(currentCard, nextCard, Swipe.LEFT, stack.width) { preserveCleanPage = true; currentIndex++; renderClean() }
                         } else if (deltaX > 0f && currentIndex > 0 && previous != null && imageReady(previousImage, previous)) {
                             animateHorizontalSwipe(currentCard, previousCard, Swipe.RIGHT, stack.width) { preserveCleanPage = true; currentIndex--; renderClean() }
+                        } else if (currentIndex == photos.lastIndex && deltaX > 0f) {
+                            // 最后一张向右划才表示完成；向左划仍然返回上一张。
+                            completeFromLast(item, currentCard)
                         } else if ((deltaX < 0f && next != null) || (deltaX > 0f && previous != null)) {
                             showToast("相邻图片正在加载")
                             currentCard.animate().translationX(0f).translationY(0f).setDuration(90L).start()
@@ -417,51 +772,50 @@ class MainActivity : Activity() {
         }
         if (oldContent != null) view.visibility = View.INVISIBLE
         content.addView(view)
-        if (!getPreferences(MODE_PRIVATE).getBoolean("operation_tips_shown", false)) {
-            view.post { showOperationTips(firstLaunch = true) }
-        }
-    }
-
-    private fun showOperationTips(firstLaunch: Boolean = false) {
-        if (firstLaunch) {
-            getPreferences(MODE_PRIVATE).edit().putBoolean("operation_tips_shown", true).apply()
-        }
-        MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.operation_tips_title)
-            .setMessage(R.string.operation_tips_message)
-            .setPositiveButton(R.string.understood, null)
-            .show()
     }
 
     private fun showSimilarityConfig() {
         val prefs = getPreferences(MODE_PRIVATE)
         val savedTimeEnabled = prefs.getBoolean("similar_time_enabled", true)
-        val savedTimeMinutes = prefs.getInt("similar_time_minutes", 3).coerceIn(0, 60)
+        val timeOptions = intArrayOf(1, 5, 10, 30, 60, 360, 720, 1440, 10080)
+        val timeLabels = arrayOf("1min", "5min", "10min", "30min", "1h", "6h", "12h", "24h", "7d")
+        val savedTimeMinutes = prefs.getInt("similar_time_minutes", 5)
         val savedPlaceEnabled = prefs.getBoolean("similar_place_enabled", true)
-        val savedPlaceMeters = prefs.getInt("similar_place_meters", 50).coerceIn(10, 100)
+        val placeOptions = intArrayOf(10, 50, 100, 500, 1000, 5000, 10000)
+        val placeLabels = arrayOf("10m", "50m", "100m", "500m", "1km", "5km", "10km")
+        val savedPlaceMeters = prefs.getInt("similar_place_meters", 50)
         val savedThreshold = prefs.getInt("similar_threshold", 90).coerceIn(50, 95)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 12, 24, 12)
         }
         val timeSwitch = android.widget.Switch(this).apply { text = "启用时间范围检测"; isChecked = savedTimeEnabled }
-        val timeValue = TextView(this).apply { text = "时间范围：$savedTimeMinutes 分钟"; setTextColor(Color.WHITE) }
+        fun nearestIndex(values: IntArray, value: Int): Int = values.indices.minByOrNull {
+            kotlin.math.abs(values[it] - value)
+        } ?: 0
+        val initialTimeIndex = nearestIndex(timeOptions, savedTimeMinutes)
+        val initialPlaceIndex = nearestIndex(placeOptions, savedPlaceMeters)
+        val timeValue = TextView(this).apply { text = "时间范围：${timeLabels[initialTimeIndex]}"; setTextColor(Color.WHITE) }
         val timeSeek = android.widget.SeekBar(this).apply {
-            max = 60
-            progress = savedTimeMinutes
+            max = timeOptions.lastIndex
+            progress = initialTimeIndex
             setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(bar: android.widget.SeekBar?, value: Int, fromUser: Boolean) { timeValue.text = "时间范围：$value 分钟" }
+                override fun onProgressChanged(bar: android.widget.SeekBar?, value: Int, fromUser: Boolean) {
+                    timeValue.text = "时间范围：${timeLabels[value.coerceIn(timeLabels.indices)]}"
+                }
                 override fun onStartTrackingTouch(bar: android.widget.SeekBar?) = Unit
                 override fun onStopTrackingTouch(bar: android.widget.SeekBar?) = Unit
             })
         }
         val placeSwitch = android.widget.Switch(this).apply { text = "启用地点范围检测"; isChecked = savedPlaceEnabled }
-        val placeValue = TextView(this).apply { text = "地点范围：$savedPlaceMeters 米"; setTextColor(Color.WHITE) }
+        val placeValue = TextView(this).apply { text = "地点范围：${placeLabels[initialPlaceIndex]}"; setTextColor(Color.WHITE) }
         val placeSeek = android.widget.SeekBar(this).apply {
-            max = 90
-            progress = savedPlaceMeters - 10
+            max = placeOptions.lastIndex
+            progress = initialPlaceIndex
             setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(bar: android.widget.SeekBar?, value: Int, fromUser: Boolean) { placeValue.text = "地点范围：${value + 10} 米" }
+                override fun onProgressChanged(bar: android.widget.SeekBar?, value: Int, fromUser: Boolean) {
+                    placeValue.text = "地点范围：${placeLabels[value.coerceIn(placeLabels.indices)]}"
+                }
                 override fun onStartTrackingTouch(bar: android.widget.SeekBar?) = Unit
                 override fun onStopTrackingTouch(bar: android.widget.SeekBar?) = Unit
             })
@@ -497,14 +851,13 @@ class MainActivity : Activity() {
             .setPositiveButton("开始计算") { _, _ ->
                 prefs.edit()
                     .putBoolean("similar_time_enabled", timeSwitch.isChecked)
-                    .putInt("similar_time_minutes", timeSeek.progress)
+                    .putInt("similar_time_minutes", timeOptions[timeSeek.progress.coerceIn(timeOptions.indices)])
                     .putBoolean("similar_place_enabled", placeSwitch.isChecked)
-                    .putInt("similar_place_meters", placeSeek.progress + 10)
-                    .putInt("similar_threshold", thresholdSeek.progress + 50)
+                    .putInt("similar_place_meters", placeOptions[placeSeek.progress.coerceIn(placeOptions.indices)])
                     .apply()
                 startSimilarityDetection(
-                    if (timeSwitch.isChecked) timeSeek.progress else 0,
-                    if (placeSwitch.isChecked) placeSeek.progress + 10 else 0,
+                    if (timeSwitch.isChecked) timeOptions[timeSeek.progress.coerceIn(timeOptions.indices)] else 0,
+                    if (placeSwitch.isChecked) placeOptions[placeSeek.progress.coerceIn(placeOptions.indices)] else 0,
                     50 + thresholdSeek.progress
                 )
             }
@@ -512,6 +865,7 @@ class MainActivity : Activity() {
     }
 
     private fun startSimilarityDetection(timeMinutes: Int, distanceMeters: Int, threshold: Int) {
+        stopBackgroundCacheBuild()
         val source = filteredCleanPhotos()
         if (source.size < 2) {
             showToast("当前范围内照片不足")
@@ -531,34 +885,75 @@ class MainActivity : Activity() {
                     headerLoading.visibility = View.GONE
                     similarityButton.visibility = View.VISIBLE
                     monthHeader.isEnabled = true
+                    val detectionSourceCount = source.size
                     if (groups.isEmpty()) {
                     monthHeader.isEnabled = true
                     monthArrow.visibility = View.VISIBLE
                     title.text = getString(R.string.app_name)
-                    showToast("没有找到相似照片")
                     subtitle.text = cleanProgressText()
+                    showSimilarityResultDialog(detectionSourceCount, groups, timeMinutes, distanceMeters, threshold)
                     } else {
                         similaritySession = SimilarDetectionSession(selectedAlbumId, cleanMonth, timeMinutes, distanceMeters, threshold, groups.toMutableList())
                         similarityMode = true
                         photos = groups.flatMap { group -> group.photos.map { it.item } }
                         currentIndex = 0
                         completionLastPhoto = null
+                        // 检测完成后不能复用普通模式的相册网格，必须重建分组相册。
+                        invalidateAlbumCache()
                         similarityButton.backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
                         similarityButton.iconTint = ColorStateList.valueOf(0xFF4CAF50.toInt())
                         renderClean()
-                        showToast("发现 ${groups.size} 组相似照片")
+                        showSimilarityResultDialog(detectionSourceCount, groups, timeMinutes, distanceMeters, threshold)
                     }
+                    maybeStartBackgroundCacheBuild()
                 }
         }
     }
 
+    private fun showSimilarityResultDialog(
+        sourceCount: Int,
+        groups: List<SimilarPhotoGroup>,
+        timeMinutes: Int,
+        distanceMeters: Int,
+        threshold: Int
+    ) {
+        val matchedPhotoCount = groups.sumOf { it.photos.size }
+        val message = buildString {
+            append("扫描照片：${sourceCount} 张\n")
+            append("相似照片组：${groups.size} 组\n")
+            append("匹配照片：${matchedPhotoCount} 张\n")
+            append("\n匹配条件\n")
+            if (timeMinutes > 0) append("时间范围：${formatTimeRange(timeMinutes)}\n")
+            if (distanceMeters > 0) append("地点范围：${formatDistanceRange(distanceMeters)}\n")
+            append("相似度阈值：${threshold}%")
+            if (groups.isEmpty()) append("\n\n未找到满足条件的相似照片")
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("检测完成")
+            .setMessage(message)
+            .setPositiveButton("知道了", null)
+            .show()
+    }
+
+    private fun formatTimeRange(minutes: Int): String = when {
+        minutes % (24 * 60) == 0 && minutes >= 24 * 60 -> "${minutes / (24 * 60)}d"
+        minutes % 60 == 0 && minutes >= 60 -> "${minutes / 60}h"
+        else -> "${minutes}min"
+    }
+
+    private fun formatDistanceRange(meters: Int): String = if (meters >= 1000 && meters % 1000 == 0) {
+        "${meters / 1000}km"
+    } else {
+        "${meters}m"
+    }
+
     private fun filteredCleanPhotos(): List<MediaItem> {
         if (similarityMode) return similaritySession?.groups?.flatMap { group -> group.photos.map { it.item } }.orEmpty()
-        val selected = cleanMonth ?: return allAlbumPhotos
+        if (cleanYear == null && cleanMonth == null) return allAlbumPhotos
         return allAlbumPhotos.filter { item ->
             val calendar = Calendar.getInstance().apply { timeInMillis = item.dateTaken }
-            calendar.get(Calendar.YEAR) == selected.first &&
-                calendar.get(Calendar.MONTH) == selected.second
+            calendar.get(Calendar.YEAR) == cleanYear &&
+                (cleanMonth == null || calendar.get(Calendar.MONTH) == cleanMonth!!.second)
         }
     }
 
@@ -578,22 +973,16 @@ class MainActivity : Activity() {
             showToast("当前相册没有可用日期")
             return
         }
-        val monthValues = listOf<Pair<Int, Int>?>(null) + months
-        val labels = listOf("全部照片") + months.map { "${it.first}年${it.second + 1}月" }
+        val years = months.map { it.first }.distinct().sortedDescending()
+        val yearLabels = listOf("全部照片") + years.map { "${it}年" }
         val dialog = MaterialAlertDialogBuilder(this)
-            .setTitle("选择年月")
-            .setItems(labels.toTypedArray()) { _, which ->
-                val currentUri = photos.getOrNull(currentIndex)?.uri
-                cleanMonth = monthValues[which]
-                photos = filteredCleanPhotos()
-                albumView = null
-                completionLastPhoto = null
-                monthPickerExpanded = false
-                animateMonthArrow(false)
-                currentIndex = currentUri?.let { uri -> photos.indexOfFirst { it.uri == uri } }
-                    ?.takeIf { it >= 0 } ?: 0
-                lastAction = null
-                renderClean()
+            .setTitle("选择年份")
+            .setItems(yearLabels.toTypedArray()) { _, which ->
+                if (which == 0) {
+                    applyCleanMonthSelection(null, null)
+                } else {
+                    showYearMonthPicker(years[which - 1], months)
+                }
             }
             .create()
         dialog.setOnDismissListener {
@@ -604,16 +993,58 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    private fun showYearMonthPicker(year: Int, months: List<Pair<Int, Int>>) {
+        val yearMonths = months
+            .filter { it.first == year }
+            .sortedByDescending { it.second }
+        val values = listOf<Pair<Int, Int>?>(null) + yearMonths
+        val labels = listOf("${year}年全部") + yearMonths.map { "${it.first}年${it.second + 1}月" }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("选择月份")
+            .setItems(labels.toTypedArray()) { _, which ->
+                val selected = values[which]
+                applyCleanMonthSelection(selected?.let { year to it.second }, year)
+            }
+            .setNegativeButton("返回") { _, _ -> showCleanMonthPicker() }
+            .setOnDismissListener {
+                if (mode == Mode.CLEAN) subtitle.text = cleanProgressText()
+            }
+            .show()
+    }
+
+    private fun applyCleanMonthSelection(selection: Pair<Int, Int>?, yearFilter: Int? = selection?.first) {
+        val currentUri = photos.getOrNull(currentIndex)?.uri
+        cleanYear = yearFilter
+        cleanMonth = selection
+        photos = filteredCleanPhotos()
+        invalidateAlbumCache()
+        completionLastPhoto = null
+        monthPickerExpanded = false
+        animateMonthArrow(false)
+        currentIndex = currentUri?.let { uri -> photos.indexOfFirst { it.uri == uri } }
+            ?.takeIf { it >= 0 } ?: 0
+        lastAction = null
+        renderClean()
+    }
+
     private fun cleanProgressText(): String {
         if (similarityMode) {
             val session = similaritySession
             if (session != null && session.groups.isNotEmpty()) {
                 val group = session.groups.getOrNull(session.groupIndex)
-                val scope = cleanMonth?.let { "${it.first}年${it.second + 1}月" } ?: "全部照片"
+                val scope = when {
+                    cleanMonth != null -> "${cleanMonth!!.first}年${cleanMonth!!.second + 1}月"
+                    cleanYear != null -> "${cleanYear}年全部"
+                    else -> "全部照片"
+                }
                 return "$scope 第${session.groupIndex + 1}/${session.groups.size}组 第${session.photoIndex + 1}/${group?.photos?.size ?: 0}张"
             }
         }
-        val label = cleanMonth?.let { "${it.first}年${it.second + 1}月" } ?: "全部照片"
+        val label = when {
+            cleanMonth != null -> "${cleanMonth!!.first}年${cleanMonth!!.second + 1}月"
+            cleanYear != null -> "${cleanYear}年全部"
+            else -> "全部照片"
+        }
         return "$label ${progressText()}"
     }
 
@@ -733,14 +1164,17 @@ class MainActivity : Activity() {
     }
 
     private fun albumDateBounds(): Pair<Long, Long>? {
-        val selected = cleanMonth ?: return null
+        val year = cleanYear
+        val selected = cleanMonth
+        if (selected == null && year == null) return null
         val start = Calendar.getInstance().apply {
             clear()
-            set(selected.first, selected.second, 1, 0, 0, 0)
+            set(year ?: selected!!.first, selected?.second ?: Calendar.JANUARY, 1, 0, 0, 0)
         }.timeInMillis
         val end = Calendar.getInstance().apply {
             clear()
-            set(selected.first, selected.second + 1, 1, 0, 0, 0)
+            if (selected != null) set(selected.first, selected.second + 1, 1, 0, 0, 0)
+            else set(year!! + 1, Calendar.JANUARY, 1, 0, 0, 0)
             add(Calendar.MILLISECOND, -1)
         }.timeInMillis
         return start to end
@@ -828,17 +1262,21 @@ class MainActivity : Activity() {
     }
 
     private fun returnFromCompletion() {
-        val action = lastAction
-        if (action != null && action.oldIndex >= photos.size) {
-            animateCompletionReturn { undo() }
-            return
-        }
         completionLastPhoto?.let { item ->
             animateCompletionReturn {
                 currentIndex = photos.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0)
                 completionLastPhoto = null
                 renderClean()
             }
+            return
+        }
+        // 普通清理中最后一张照片加入垃圾箱后，返回只显示空状态，
+        // 不能把已加入垃圾箱的照片误当成撤回操作。
+        animateCompletionReturn {
+            lastAction = null
+            completionLastPhoto = null
+            currentIndex = photos.size
+            renderClean()
         }
     }
 
@@ -867,6 +1305,7 @@ class MainActivity : Activity() {
 
     private fun configureHeaderAction(calendar: Boolean) {
         val button = findViewById<MaterialButton>(R.id.hint_button)
+        button.visibility = View.VISIBLE
         if (calendar) {
             button.layoutParams = button.layoutParams.apply {
                 width = (23 * 1.25f * resources.displayMetrics.density).toInt()
@@ -925,8 +1364,15 @@ class MainActivity : Activity() {
 
     private fun jumpAlbumToDate(selectedDate: Long) {
         if (cleanMonth != null && !isDateInMonth(selectedDate, cleanMonth!!)) {
+            cleanYear = null
             cleanMonth = null
             photos = allAlbumPhotos
+        } else if (cleanMonth == null && cleanYear != null) {
+            val selectedCalendar = Calendar.getInstance().apply { timeInMillis = selectedDate }
+            if (selectedCalendar.get(Calendar.YEAR) != cleanYear) {
+                cleanYear = null
+                photos = allAlbumPhotos
+            }
         }
         val targetIndex = allAlbumPhotos.indices
             .filter { allAlbumPhotos[it].dateTaken >= 946684800000L }
@@ -945,36 +1391,28 @@ class MainActivity : Activity() {
             syncAlbumCurrentPhoto()
             updateAlbumDate(albumScroll?.scrollY ?: 0)
         } else if (!albumLoadingNow) {
-            albumLoadingNow = true
-            albumLoading?.visibility = View.VISIBLE
-            val session = albumSession
-            Thread {
-                val nearby = repository.queryImagesAroundDate(
-                    bucketId = selectedAlbumId,
-                    dateTaken = target.dateTaken,
-                    limit = albumPageSize * 3,
-                    dateTakenFrom = albumDateBounds()?.first,
-                    dateTakenTo = albumDateBounds()?.second
-                )
-                val pending = trashStore.load()
-                val page = nearby.filterNot { it.uri.toString() in pending }
-                runOnUiThread {
-                    if (session != albumSession || mode != Mode.ALBUM) return@runOnUiThread
-                    albumLoadingNow = false
-                    albumLoading?.visibility = View.GONE
-                    albumDateWindowMode = true
-                    albumHasMore = false
-                    albumOffset = 0
-                    albumWindowCanLoadOlder = nearby.size >= albumPageSize * 3
-                    albumWindowCanLoadNewer = nearby.size >= albumPageSize * 3
-                    albumWindowOldestDate = page.minOfOrNull { it.dateTaken } ?: Long.MIN_VALUE
-                    albumWindowNewestDate = page.maxOfOrNull { it.dateTaken } ?: Long.MIN_VALUE
-                    albumItems.clear()
-                    albumGrid?.removeAllViews()
-                    appendAlbumPage(page)
-                    syncAlbumCurrentPhoto()
-                }
-            }.start()
+            // allAlbumPhotos 已经是当前相册的完整、按最终有效日期排序列表。
+            // 直接按索引取附近页面，避免把 EXIF/修改时间兜底日期错误地
+            // 当成 MediaStore 原始 DATE_TAKEN 去查询，导致只返回少量照片。
+            val targetPosition = allAlbumPhotos.indexOfFirst { it.uri == target.uri }
+            if (targetPosition < 0) return
+            val windowSize = albumPageSize * 3
+            val start = (targetPosition - albumPageSize).coerceAtLeast(0)
+            val end = minOf(allAlbumPhotos.size, start + windowSize)
+            val pending = trashStore.load()
+            val page = allAlbumPhotos.subList(start, end)
+                .filterNot { it.uri.toString() in pending }
+            albumDateWindowMode = true
+            albumHasMore = false
+            albumOffset = 0
+            albumWindowCanLoadOlder = start > 0
+            albumWindowCanLoadNewer = end < allAlbumPhotos.size
+            albumWindowOldestDate = page.minOfOrNull { it.dateTaken } ?: Long.MIN_VALUE
+            albumWindowNewestDate = page.maxOfOrNull { it.dateTaken } ?: Long.MIN_VALUE
+            albumItems.clear()
+            albumGrid?.removeAllViews()
+            appendAlbumPage(page)
+            syncAlbumCurrentPhoto()
         }
     }
 
@@ -985,16 +1423,51 @@ class MainActivity : Activity() {
         monthHeader.visibility = View.VISIBLE
         monthArrow.visibility = View.GONE
         similarityButton.visibility = View.GONE
-        findViewById<MaterialButton>(R.id.hint_button).visibility = if (similarityMode) View.GONE else View.VISIBLE
+        val moveButton = findViewById<MaterialButton>(R.id.album_move_button)
+        val deleteButton = findViewById<MaterialButton>(R.id.album_delete_button)
+        val cancelButton = findViewById<MaterialButton>(R.id.album_cancel_button)
+        cancelButton.visibility = if (!similarityMode && albumSelectionMode) View.VISIBLE else View.GONE
+        moveButton.visibility = if (!similarityMode && albumSelectionMode) View.VISIBLE else View.GONE
+        deleteButton.visibility = if (!similarityMode && albumSelectionMode) View.VISIBLE else View.GONE
         configureHeaderAction(calendar = similarityMode.not())
+        findViewById<MaterialButton>(R.id.hint_button).visibility = if (similarityMode || albumSelectionMode) View.GONE else View.VISIBLE
         content.removeAllViews()
         if (similarityMode) {
+            albumView?.let { cachedView ->
+                content.addView(cachedView)
+                albumScroll = cachedView.findViewById(R.id.album_scroll)
+                headerLoading.visibility = if (similarityAlbumLoading) View.VISIBLE else View.GONE
+                if (similarityAlbumLoading) {
+                    similarityAlbumGroupsContainer?.let { container ->
+                        // 使离开相册期间尚未执行的旧回调失效，再从已加载位置续接。
+                        similarityAlbumRenderSession = ++albumSession
+                        appendSimilarityAlbumGroups(
+                            cachedView,
+                            container,
+                            similaritySession ?: return@let,
+                            resources.displayMetrics.widthPixels / 4,
+                            similarityAlbumLoadedGroups,
+                            similarityAlbumRenderSession
+                        )
+                    }
+                } else {
+                    subtitle.text = "${similaritySession?.groups?.size ?: 0} 组相似照片"
+                    cachedView.post { similarityAlbumTargetGroup?.let { albumScroll?.scrollTo(0, it.top) } }
+                }
+                return
+            }
             renderSimilarityAlbum()
             return
         }
+        // 避免把用户手动翻过的大量分页 View 原样重新布局；重新进入时只重建当前照片附近窗口。
+        if (albumView != null && albumItems.size > albumPageSize * 3) {
+            invalidateAlbumCache()
+        }
         albumView?.let { cachedView ->
             content.addView(cachedView)
+            updateAlbumSelectionLayout(cachedView)
             syncAlbumCurrentPhoto()
+            updateAlbumSelectionCells()
             updateAlbumDate(albumScroll?.scrollY ?: 0)
             return
         }
@@ -1006,6 +1479,7 @@ class MainActivity : Activity() {
         albumLoading = headerLoading
         view.findViewById<TextView>(R.id.current_album_name).text = selectedAlbumName
         view.findViewById<View>(R.id.album_selector_bar).setOnClickListener { openAlbumPicker() }
+        updateAlbumSelectionLayout(view)
         albumOffset = 0
         albumHasMore = true
         albumLoadingNow = false
@@ -1044,7 +1518,7 @@ class MainActivity : Activity() {
 
     private fun renderSimilarityAlbum() {
         val session = similaritySession ?: return
-        subtitle.text = "${session.groups.size} 组相似照片"
+        subtitle.text = "正在加载相似照片 0/${session.groups.size}组"
         val view = LayoutInflater.from(this).inflate(R.layout.view_album, content, false)
         albumView = view
         val scroll = view.findViewById<ScrollView>(R.id.album_scroll)
@@ -1061,8 +1535,30 @@ class MainActivity : Activity() {
         scroll.removeView(oldGrid)
         scroll.addView(groupsContainer)
         albumGrid = null
-        var targetGroupView: View? = null
-        session.groups.forEachIndexed { groupIndex, group ->
+        similarityAlbumTargetGroup = null
+        similarityAlbumGroupsContainer = groupsContainer
+        albumSession++
+        val renderSession = albumSession
+        similarityAlbumRenderSession = renderSession
+        similarityAlbumLoadedGroups = 0
+        similarityAlbumLoading = true
+        content.addView(view)
+        headerLoading.visibility = View.VISIBLE
+        appendSimilarityAlbumGroups(view, groupsContainer, session, cellSize, 0, renderSession)
+    }
+
+    private fun appendSimilarityAlbumGroups(
+        view: View,
+        groupsContainer: LinearLayout,
+        session: SimilarDetectionSession,
+        cellSize: Int,
+        startIndex: Int,
+        renderSession: Int
+    ) {
+        if (mode != Mode.ALBUM || similaritySession !== session || renderSession != albumSession) return
+        val endIndex = minOf(startIndex + 3, session.groups.size)
+        for (groupIndex in startIndex until endIndex) {
+            val group = session.groups[groupIndex]
             val label = TextView(this).apply {
                 text = "第${groupIndex + 1}组"
                 setTextColor(Color.WHITE)
@@ -1070,7 +1566,7 @@ class MainActivity : Activity() {
                 setPadding(8, 18, 8, 10)
             }
             groupsContainer.addView(label, LinearLayout.LayoutParams(-1, -2))
-            if (groupIndex == session.groupIndex) targetGroupView = label
+            if (groupIndex == session.groupIndex) similarityAlbumTargetGroup = label
             val groupGrid = GridLayout(this).apply {
                 columnCount = 4
                 useDefaultMargins = false
@@ -1097,8 +1593,19 @@ class MainActivity : Activity() {
                 ).apply { width = 0; height = cellSize })
             }
         }
-        scroll.post { targetGroupView?.let { scroll.scrollTo(0, it.top) } }
-        content.addView(view)
+        val loaded = endIndex
+        similarityAlbumLoadedGroups = loaded
+        subtitle.text = "正在加载相似照片 $loaded/${session.groups.size}组"
+        if (loaded < session.groups.size) {
+            view.postDelayed({
+                appendSimilarityAlbumGroups(view, groupsContainer, session, cellSize, loaded, renderSession)
+            }, 40L)
+        } else {
+            similarityAlbumLoading = false
+            headerLoading.visibility = View.GONE
+            subtitle.text = "${session.groups.size} 组相似照片"
+            view.post { similarityAlbumTargetGroup?.let { albumScroll?.scrollTo(0, it.top) } }
+        }
     }
 
     private fun navigateToSimilarityPhoto() {
@@ -1112,6 +1619,9 @@ class MainActivity : Activity() {
         val scroll = albumScroll ?: return
         val grid = albumGrid ?: return
         if (albumUserTouching) return
+        // 首屏内容尚未超过可视区域时，不要因为 ScrollView 初始布局反复触发分页。
+        // 等用户真正滑动到边界后再加载下一页，避免出现持续向下刷新的循环。
+        if (grid.height <= scroll.height) return
         val scrollY = scroll.scrollY
         if (albumDateWindowMode) {
             val atTop = scrollY <= 0
@@ -1132,14 +1642,9 @@ class MainActivity : Activity() {
         albumLoading?.visibility = View.VISIBLE
         val offset = albumOffset
         Thread {
-            val bounds = albumDateBounds()
-            val rawPage = repository.queryImages(
-                bucketId = selectedAlbumId,
-                limit = albumPageSize,
-                offset = offset,
-                dateTakenFrom = bounds?.first,
-                dateTakenTo = bounds?.second
-            )
+            // photos 已经包含当前相册、月份/年份筛选和垃圾箱过滤结果，
+            // 直接从这里分页，避免再次按 MediaStore 原始 DATE_TAKEN 查询。
+            val rawPage = photos.drop(offset).take(albumPageSize)
             val pending = trashStore.load()
             val page = rawPage.filterNot { it.uri.toString() in pending }
             runOnUiThread {
@@ -1152,7 +1657,11 @@ class MainActivity : Activity() {
                     addEmpty("暂无照片", "系统图库中没有可显示的照片")
                 } else {
                     appendAlbumPage(page)
-                    if (albumTargetUri != null && albumHasMore) loadAlbumPage(session)
+                    // 当前照片不在首屏时由 MediaStore 按日期直接查询附近页，禁止递归加载整本相册。
+                    val target = albumTargetUri?.let { uri -> allAlbumPhotos.firstOrNull { it.uri.toString() == uri } }
+                    if (target != null && albumHasMore && target.dateTaken >= 946684800000L) {
+                        jumpAlbumToDate(target.dateTaken)
+                    }
                 }
             }
         }.start()
@@ -1168,47 +1677,38 @@ class MainActivity : Activity() {
         albumWindowLoading = true
         albumLoading?.visibility = View.VISIBLE
         val oldScrollY = albumScroll?.scrollY ?: 0
-        Thread {
-            val raw = if (older) {
-                val bounds = albumDateBounds()
-                repository.queryImages(
-                    bucketId = selectedAlbumId,
-                    limit = albumPageSize,
-                    dateTakenFrom = bounds?.first,
-                    dateTakenTo = minOf(cursor, bounds?.second ?: cursor),
-                    sortDescending = true
-                )
-            } else {
-                val bounds = albumDateBounds()
-                repository.queryImages(
-                    bucketId = selectedAlbumId,
-                    limit = albumPageSize,
-                    dateTakenFrom = maxOf(cursor, bounds?.first ?: cursor),
-                    dateTakenTo = bounds?.second,
-                    sortDescending = false
-                ).sortedWith(compareByDescending<MediaItem> { it.dateTaken }.thenByDescending { it.id })
-            }
-            val pending = trashStore.load()
-            val page = raw.filterNot { it.uri.toString() in pending }
-                .filterNot { item -> albumItems.any { it.uri == item.uri } }
-            runOnUiThread {
-                if (session != albumSession || mode != Mode.ALBUM) return@runOnUiThread
-                albumWindowLoading = false
-                albumLoading?.visibility = View.GONE
-                if (raw.size < albumPageSize || page.isEmpty()) {
-                    if (older) albumWindowCanLoadOlder = false else albumWindowCanLoadNewer = false
-                }
-                if (page.isNotEmpty()) {
-                    if (older) {
-                        albumWindowOldestDate = minOf(albumWindowOldestDate, page.minOf { it.dateTaken })
-                        appendAlbumPage(page)
-                    } else {
-                        albumWindowNewestDate = maxOf(albumWindowNewestDate, page.maxOf { it.dateTaken })
-                        prependAlbumPage(page, oldScrollY)
-                    }
-                }
-            }
-        }.start()
+        // 日期可能来自文件修改/加入媒体库时间，不能再用原始 DATE_TAKEN 查询邻页。
+        // 当前相册已经载入完整列表，按列表索引追加即可保证顺序和连续性。
+        val loadedIndexes = photos.indices.filter { index ->
+            albumItems.any { it.uri == photos[index].uri }
+        }
+        val start: Int
+        val end: Int
+        if (loadedIndexes.isEmpty()) {
+            albumWindowLoading = false
+            albumLoading?.visibility = View.GONE
+            return
+        } else if (older) {
+            start = loadedIndexes.maxOrNull()!! + 1
+            end = minOf(photos.size, start + albumPageSize)
+        } else {
+            end = loadedIndexes.minOrNull()!!
+            start = (end - albumPageSize).coerceAtLeast(0)
+        }
+        val pending = trashStore.load()
+        val page = photos.subList(start, end)
+            .filterNot { it.uri.toString() in pending }
+        albumWindowLoading = false
+        albumLoading?.visibility = View.GONE
+        if (page.isEmpty()) {
+            if (older) albumWindowCanLoadOlder = false else albumWindowCanLoadNewer = false
+        } else if (older) {
+            albumWindowOldestDate = page.minOf { it.dateTaken }
+            appendAlbumPage(page)
+        } else {
+            albumWindowNewestDate = page.maxOf { it.dateTaken }
+            prependAlbumPage(page, oldScrollY)
+        }
     }
 
     private fun appendAlbumPage(page: List<MediaItem>) {
@@ -1228,7 +1728,7 @@ class MainActivity : Activity() {
             loadThumbnailAsync(albumImage, item, cellSize, cellSize)
             card.strokeWidth = if (item.uri == currentUri) 5 else 0
             card.strokeColor = if (item.uri == currentUri) getColor(R.color.qcleaner_accent) else 0x00000000
-            card.setOnClickListener { navigateTo(item) }
+            bindAlbumSelectionCell(item, cell, card) { navigateTo(item) }
             val params = GridLayout.LayoutParams(
                 GridLayout.spec(absoluteIndex / 4),
                 GridLayout.spec(absoluteIndex % 4, 1, 1f)
@@ -1242,6 +1742,7 @@ class MainActivity : Activity() {
                 grid.post { albumScroll?.scrollTo(0, cell.top) }
             }
         }
+        updateAlbumSelectionUi()
         updateAlbumDate(albumScroll?.scrollY ?: 0)
         grid.post {
             val currentScroll = albumScroll ?: return@post
@@ -1265,7 +1766,7 @@ class MainActivity : Activity() {
             loadThumbnailAsync(albumImage, item, cellSize, cellSize)
             card.strokeWidth = if (item.uri == currentUri) 5 else 0
             card.strokeColor = if (item.uri == currentUri) getColor(R.color.qcleaner_accent) else 0x00000000
-            card.setOnClickListener { navigateTo(item) }
+            bindAlbumSelectionCell(item, cell, card) { navigateTo(item) }
             grid.addView(cell, 0)
         }
         albumItems.addAll(0, page)
@@ -1286,6 +1787,415 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun bindAlbumSelectionCell(item: MediaItem, cell: View, card: MaterialCardView, open: () -> Unit) {
+        val check = cell.findViewById<android.widget.CheckBox>(R.id.album_item_check)
+        check.visibility = if (albumSelectionMode) View.VISIBLE else View.GONE
+        check.isChecked = item.uri.toString() in selectedAlbumUris
+        check.setOnClickListener { setAlbumItemSelected(item, check.isChecked) }
+        card.setOnLongClickListener {
+            if (similarityMode) return@setOnLongClickListener false
+            if (!albumSelectionMode) {
+                enterAlbumSelectionMode()
+            }
+            toggleAlbumItem(item)
+            true
+        }
+        card.setOnClickListener {
+            if (albumSelectionMode) toggleAlbumItem(item) else open()
+        }
+        card.setOnTouchListener { _, event ->
+            if (!albumSelectionMode) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    albumSelectionDragging = false
+                    albumSelectionDragValue = null
+                    albumSelectionDragStartIndex = albumItems.indexOfFirst { it.uri == item.uri }.takeIf { it >= 0 }
+                    albumSelectionDragOriginal = selectedAlbumUris.toSet()
+                    albumSelectionDragStartRawX = event.rawX
+                    albumSelectionDragStartRawY = event.rawY
+                    albumSelectionGestureAxis = 0
+                    albumSelectionDownRawX = event.rawX
+                    albumSelectionDownRawY = event.rawY
+                    card.parent?.requestDisallowInterceptTouchEvent(false)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (albumSelectionGestureAxis == 0) {
+                        val deltaX = kotlin.math.abs(event.rawX - albumSelectionDownRawX)
+                        val deltaY = kotlin.math.abs(event.rawY - albumSelectionDownRawY)
+                        if (deltaX > 12f || deltaY > 12f) {
+                            if (deltaX > deltaY) {
+                                albumSelectionGestureAxis = 1
+                                albumSelectionDragging = true
+                                card.parent?.requestDisallowInterceptTouchEvent(true)
+                            } else {
+                                albumSelectionGestureAxis = -1
+                                albumSelectionDragging = false
+                                albumSelectionDragValue = null
+                                albumSelectionDragStartIndex = null
+                                card.parent?.requestDisallowInterceptTouchEvent(false)
+                                return@setOnTouchListener false
+                            }
+                        }
+                    }
+                    if (albumSelectionGestureAxis == 1) {
+                        selectAlbumCellAt(event.rawX, event.rawY, item)
+                        true
+                    } else if (albumSelectionGestureAxis == -1) {
+                        false
+                    } else {
+                        true
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (albumSelectionGestureAxis == 0) toggleAlbumItem(item)
+                    albumSelectionDragging = false
+                    albumSelectionDragValue = null
+                    albumSelectionDragStartIndex = null
+                    albumSelectionDragOriginal = emptySet()
+                    albumSelectionGestureAxis = 0
+                    card.parent?.requestDisallowInterceptTouchEvent(false)
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    albumSelectionDragging = false
+                    albumSelectionDragValue = null
+                    albumSelectionDragStartIndex = null
+                    albumSelectionDragOriginal = emptySet()
+                    albumSelectionGestureAxis = 0
+                    card.parent?.requestDisallowInterceptTouchEvent(false)
+                    true
+                }
+                else -> true
+            }
+        }
+    }
+
+    private fun setAlbumItemSelected(item: MediaItem, selected: Boolean) {
+        val key = item.uri.toString()
+        if (selected) selectedAlbumUris.add(key) else selectedAlbumUris.remove(key)
+        updateAlbumSelectionUi()
+    }
+
+    private fun toggleAlbumItem(item: MediaItem) {
+        setAlbumItemSelected(item, item.uri.toString() !in selectedAlbumUris)
+    }
+
+    private fun updateAlbumSelectionUi() {
+        val moveButton = findViewById<MaterialButton>(R.id.album_move_button)
+        val deleteButton = findViewById<MaterialButton>(R.id.album_delete_button)
+        val cancelButton = findViewById<MaterialButton>(R.id.album_cancel_button)
+        val active = mode == Mode.ALBUM && !similarityMode && albumSelectionMode
+        cancelButton.visibility = if (active) View.VISIBLE else View.GONE
+        moveButton.visibility = if (active) View.VISIBLE else View.GONE
+        deleteButton.visibility = if (active) View.VISIBLE else View.GONE
+        findViewById<MaterialButton>(R.id.hint_button).visibility = if (active || similarityMode) View.GONE else View.VISIBLE
+        if (active) subtitle.text = "已选择${selectedAlbumUris.size}项"
+        else if (mode == Mode.ALBUM) updateAlbumDate(albumScroll?.scrollY ?: 0)
+        val grid = albumGrid ?: return
+        for (index in 0 until grid.childCount) {
+            val cell = grid.getChildAt(index)
+            val item = albumItems.getOrNull(index) ?: continue
+            val check = cell.findViewById<android.widget.CheckBox>(R.id.album_item_check)
+            check.visibility = if (active) View.VISIBLE else View.GONE
+            check.isChecked = item.uri.toString() in selectedAlbumUris
+            val card = cell.findViewById<MaterialCardView>(R.id.album_item_card)
+            if (active && item.uri.toString() in selectedAlbumUris) {
+                card.strokeWidth = (3 * resources.displayMetrics.density).toInt()
+                card.strokeColor = Color.rgb(70, 145, 255)
+            } else {
+                // 多选模式不显示清理页当前照片的单张红色高亮。
+                val current = !active && item.uri == photos.getOrNull(currentIndex)?.uri
+                card.strokeWidth = if (current) 5 else 0
+                card.strokeColor = if (current) getColor(R.color.qcleaner_accent) else Color.TRANSPARENT
+            }
+        }
+    }
+
+    private fun updateAlbumSelectionCells() = updateAlbumSelectionUi()
+
+    private fun selectAlbumCellAt(rawX: Float, rawY: Float, startItem: MediaItem) {
+        val grid = albumGrid ?: return
+        if (albumSelectionDragValue == null) {
+            albumSelectionDragValue = startItem.uri.toString() !in selectedAlbumUris
+        }
+        // 每次移动都从本次手势开始前的状态重算，矩形缩小时，
+        // 被移出矩形的照片会立即恢复原来的选中/未选中状态。
+        selectedAlbumUris.clear()
+        selectedAlbumUris.addAll(albumSelectionDragOriginal)
+        // 按网格从左到右、从上到下的线性 indexPath 范围选择。
+        // 例如 [1,2] 到 [3,3] 会覆盖 [1,2]...[1,4]、
+        // [2,1]...[2,4]、[3,1]...[3,3]，共 10 张。
+        val targetIndex = (0 until grid.childCount).firstOrNull { index ->
+            val cell = grid.getChildAt(index)
+            val location = IntArray(2)
+            cell.getLocationOnScreen(location)
+            val cellLeft = location[0].toFloat()
+            val cellTop = location[1].toFloat()
+            val cellRight = cellLeft + cell.width
+            val cellBottom = cellTop + cell.height
+            rawX >= cellLeft && rawX <= cellRight && rawY >= cellTop && rawY <= cellBottom
+        } ?: return
+        val startIndex = albumSelectionDragStartIndex ?: return
+        val minIndex = minOf(startIndex, targetIndex)
+        val maxIndex = maxOf(startIndex, targetIndex)
+        for (index in minIndex..maxIndex) {
+            val item = albumItems.getOrNull(index) ?: continue
+            if (albumSelectionDragValue == true) selectedAlbumUris.add(item.uri.toString())
+            else selectedAlbumUris.remove(item.uri.toString())
+        }
+        updateAlbumSelectionUi()
+    }
+
+    private fun enterAlbumSelectionMode() {
+        albumSelectionMode = true
+        albumSelectionDragging = false
+        albumSelectionDragValue = null
+        albumSelectionDragStartIndex = null
+        albumSelectionDragOriginal = emptySet()
+        albumSelectionDragStartRawX = 0f
+        albumSelectionDragStartRawY = 0f
+        albumSelectionGestureAxis = 0
+        bottomNavigation.visibility = View.VISIBLE
+        content.setPadding(0, 0, 0, 0)
+        val selectorBar = albumView?.findViewById<View>(R.id.album_selector_bar)
+        selectorBar?.visibility = View.VISIBLE
+        albumScroll?.setPadding(0, 0, 0, 0)
+        updateAlbumSelectionUi()
+        bottomNavigation.post {
+            val duration = 200L
+            val nav = bottomNavigation
+            val navDistance = nav.height.toFloat().coerceAtLeast(1f)
+            val barDistance = (selectorBar?.height ?: 0).toFloat() + (16 * resources.displayMetrics.density)
+            nav.animate()
+                .translationY(navDistance)
+                .alpha(0f)
+                .setDuration(duration)
+                .setInterpolator(AccelerateInterpolator(1.2f))
+                .withEndAction {
+                    nav.visibility = View.GONE
+                    nav.translationY = 0f
+                    nav.alpha = 1f
+                }
+                .start()
+            selectorBar?.animate()
+                ?.translationY(barDistance)
+                ?.alpha(0f)
+                ?.setDuration(duration)
+                ?.setInterpolator(AccelerateInterpolator(1.2f))
+                ?.withEndAction {
+                    selectorBar.visibility = View.GONE
+                    selectorBar.translationY = 0f
+                    selectorBar.alpha = 1f
+                }
+                ?.start()
+        }
+    }
+
+    private fun exitAlbumSelectionMode() {
+        selectedAlbumUris.clear()
+        albumSelectionMode = false
+        albumSelectionDragging = false
+        albumSelectionDragValue = null
+        albumSelectionDragStartIndex = null
+        albumSelectionDragOriginal = emptySet()
+        albumSelectionDragStartRawX = 0f
+        albumSelectionDragStartRawY = 0f
+        albumSelectionGestureAxis = 0
+        val selectorBar = albumView?.findViewById<View>(R.id.album_selector_bar)
+        bottomNavigation.visibility = View.VISIBLE
+        updateAlbumSelectionLayout()
+        selectorBar?.visibility = View.VISIBLE
+        albumScroll?.setPadding(0, 0, 0, (72 * resources.displayMetrics.density).toInt())
+        updateAlbumSelectionUi()
+        bottomNavigation.post {
+            val duration = 200L
+            val nav = bottomNavigation
+            val navDistance = nav.height.toFloat().coerceAtLeast(1f)
+            val barDistance = (selectorBar?.height ?: 0).toFloat() + (16 * resources.displayMetrics.density)
+            nav.translationY = navDistance
+            nav.alpha = 0f
+            selectorBar?.translationY = barDistance
+            selectorBar?.alpha = 0f
+            nav.animate()
+                .translationY(0f)
+                .alpha(1f)
+                .setDuration(duration)
+                .setInterpolator(DecelerateInterpolator(1.2f))
+                .start()
+            selectorBar?.animate()
+                ?.translationY(0f)
+                ?.alpha(1f)
+                ?.setDuration(duration)
+                ?.setInterpolator(DecelerateInterpolator(1.2f))
+                ?.start()
+        }
+    }
+
+    private fun updateAlbumSelectionLayout(view: View? = albumView) {
+        if (mode != Mode.ALBUM || similarityMode) return
+        val active = albumSelectionMode
+        bottomNavigation.visibility = if (active) View.GONE else View.VISIBLE
+        // 普通相册和多选相册使用完全相同的网格宽度与单元格尺寸。
+        content.setPadding(0, 0, 0, 0)
+        view?.findViewById<View>(R.id.album_selector_bar)?.visibility = if (active) View.GONE else View.VISIBLE
+        albumScroll?.setPadding(0, 0, 0, if (active) 0 else (72 * resources.displayMetrics.density).toInt())
+    }
+
+    private fun resolveSelectedAlbumItems(): List<MediaItem> {
+        if (selectedAlbumUris.isEmpty()) return emptyList()
+        val byUri = LinkedHashMap<String, MediaItem>()
+        (allAlbumPhotos + albumItems).forEach { item -> byUri[item.uri.toString()] = item }
+        val missing = selectedAlbumUris.filterNot(byUri::containsKey)
+        if (missing.isNotEmpty()) {
+            repository.queryImages(bucketId = selectedAlbumId)
+                .filter { it.uri.toString() in missing }
+                .forEach { byUri[it.uri.toString()] = it }
+        }
+        return selectedAlbumUris.mapNotNull(byUri::get)
+    }
+
+    private fun deleteSelectedAlbumPhotos() {
+        val selected = resolveSelectedAlbumItems()
+        val selectedKeys = selected.map { it.uri.toString() }.toSet()
+        if (selected.isEmpty()) {
+            showToast("请先选择照片")
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("加入垃圾箱")
+            .setMessage("确定将选中的 ${selected.size} 张照片加入垃圾箱吗？")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("加入") { _, _ ->
+                selected.forEach { trashStore.add(it.uri) }
+                selectedAlbumUris.clear()
+                albumSelectionMode = false
+                invalidateAlbumCache()
+                allAlbumPhotos = allAlbumPhotos.filterNot { it.uri.toString() in selectedKeys }
+                photos = filteredCleanPhotos()
+                currentIndex = currentIndex.coerceIn(0, photos.size)
+                renderAlbum()
+                showToast("已加入垃圾箱 ${selected.size} 张")
+            }
+            .show()
+    }
+
+    private fun showMoveAlbumPicker(selectedOverride: List<MediaItem>? = null) {
+        val selected = selectedOverride ?: resolveSelectedAlbumItems()
+        if (selected.isEmpty()) {
+            showToast("请先选择照片")
+            return
+        }
+        val dialog = Dialog(this)
+        val picker = LayoutInflater.from(this).inflate(R.layout.dialog_album_picker, null)
+        val list = picker.findViewById<LinearLayout>(R.id.album_choice_list)
+        picker.findViewById<TextView>(R.id.album_picker_title).text = "选择要移动到的相册"
+        dialog.setContentView(picker)
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+        dialog.window?.let { forceBlackSystemBars(it) }
+        dialog.window?.setLayout(-1, -1)
+        Thread {
+            val sourceBucketIds = selected.mapNotNull { it.bucketId }.toSet().ifEmpty {
+                selectedAlbumId?.let(::setOf) ?: emptySet()
+            }
+            val albums = repository.queryAlbums().filter { it.id != null && it.id !in sourceBucketIds }
+            runOnUiThread {
+                if (!dialog.isShowing) return@runOnUiThread
+                albums.forEach { album ->
+                    val row = LayoutInflater.from(this).inflate(R.layout.item_album_choice, list, false)
+                    album.cover?.let { loadThumbnailAsync(row.findViewById(R.id.album_choice_cover), it, 48, 48) }
+                    row.findViewById<TextView>(R.id.album_choice_name).text = album.name
+                    row.findViewById<TextView>(R.id.album_choice_count).text = "${album.count}"
+                    row.setOnClickListener {
+                        dialog.dismiss()
+                        moveSelectedPhotosTo(album, selected)
+                    }
+                    list.addView(row)
+                }
+            }
+        }.start()
+    }
+
+    private fun moveSelectedPhotosTo(album: PhotoAlbum, selected: List<MediaItem>) {
+        if (Build.VERSION.SDK_INT < 29 || album.cover?.relativePath.isNullOrBlank()) {
+            showToast("当前系统不支持移动到指定相册")
+            return
+        }
+        val targetPath = album.cover?.relativePath?.trimEnd('/') + "/"
+        pendingMoveFromClean = mode == Mode.CLEAN
+        if (Build.VERSION.SDK_INT >= 30) {
+            pendingMoveItems = selected
+            pendingMoveRelativePath = targetPath
+            val request = MediaStore.createWriteRequest(contentResolver, selected.map { it.uri })
+            startIntentSenderForResult(request.intentSender, moveRequest, null, 0, 0, 0)
+            return
+        }
+        performMoveSelectedPhotos(selected, targetPath)
+    }
+
+    private fun performMoveSelectedPhotos(selected: List<MediaItem>, targetPath: String) {
+        val values = android.content.ContentValues().apply {
+            put(MediaStore.Images.Media.RELATIVE_PATH, targetPath)
+        }
+        var moved = 0
+        val failures = mutableListOf<String>()
+        selected.forEach { item ->
+            val currentPath = item.relativePath?.trimEnd('/')?.plus("/")
+            if (currentPath != null && currentPath == targetPath) {
+                failures += "已在目标相册"
+                return@forEach
+            }
+            try {
+                val updated = contentResolver.update(item.uri, values, null, null)
+                if (updated > 0) {
+                    moved++
+                } else {
+                    failures += "MediaStore 未更新（可能无写入权限或路径无效）"
+                }
+            } catch (error: SecurityException) {
+                failures += "没有写入权限"
+            } catch (error: Exception) {
+                val detail = error.message?.trim()?.takeIf { it.isNotEmpty() } ?: error.javaClass.simpleName
+                failures += detail
+            }
+        }
+        val fromClean = pendingMoveFromClean
+        pendingMoveFromClean = false
+        if (fromClean) {
+            val movedUris = selected.map { it.uri }.toSet()
+            invalidateAlbumCache()
+            allAlbumPhotos = repository.queryImages(bucketId = selectedAlbumId)
+                .filterNot { it.uri.toString() in trashStore.load() }
+            photos = photos.filterNot { it.uri in movedUris }
+            currentIndex = currentIndex.coerceAtMost(photos.size)
+            lastAction = null
+            renderClean()
+            showMoveResultToast(moved, failures)
+            return
+        }
+        selectedAlbumUris.clear()
+        albumSelectionMode = false
+        invalidateAlbumCache()
+        allAlbumPhotos = repository.queryImages(bucketId = selectedAlbumId)
+            .filterNot { it.uri.toString() in trashStore.load() }
+        photos = filteredCleanPhotos()
+        currentIndex = currentIndex.coerceIn(0, photos.size)
+        renderAlbum()
+        showMoveResultToast(moved, failures)
+    }
+
+    private fun showMoveResultToast(moved: Int, failures: List<String>) {
+        if (failures.isEmpty()) {
+            showToast("已移动 $moved 张照片")
+            return
+        }
+        val reasons = failures.distinct()
+        val details = reasons.take(2).joinToString("；")
+        val suffix = if (reasons.size > 2) "；另有${reasons.size - 2}种原因" else ""
+        showToast("已移动 $moved 张，失败 ${failures.size} 张：$details$suffix")
+    }
+
     private fun syncAlbumCurrentPhoto() {
         val grid = albumGrid ?: return
         val currentUri = photos.getOrNull(currentIndex)?.uri
@@ -1304,6 +2214,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateAlbumDate(scrollY: Int) {
+        if (albumSelectionMode) return
         val grid = albumGrid ?: return
         val visibleIndex = (0 until grid.childCount).firstOrNull { index ->
             grid.getChildAt(index).bottom > scrollY
@@ -1320,7 +2231,9 @@ class MainActivity : Activity() {
     private fun loadThumbnailAsync(imageView: ImageView, item: MediaItem, width: Int, height: Int) {
         val targetWidth = width.coerceAtLeast(1)
         val targetHeight = height.coerceAtLeast(1)
-        val key = item.uri.toString()
+        // 同一张照片可能同时用于相册封面、网格缩略图和垃圾箱列表，
+        // 必须把目标尺寸放入缓存键，避免先加载的 48x48 封面被放大复用。
+        val key = "${item.uri}|${targetWidth}x${targetHeight}"
         imageView.tag = key
         thumbnailCache.get(key)?.let {
             imageView.setImageBitmap(it)
@@ -1353,6 +2266,7 @@ class MainActivity : Activity() {
         val targetWidth = width.coerceAtLeast(1)
         val targetHeight = height.coerceAtLeast(1)
         val key = item.uri.toString()
+        val orientation = exifOrientation(item)
         imageView.tag = key
         fullImageCache.get(key)?.let {
             imageView.setImageBitmap(it)
@@ -1360,22 +2274,21 @@ class MainActivity : Activity() {
         }
         fullImageExecutor.execute {
             val bitmap = runCatching {
-                if (Build.VERSION.SDK_INT >= 28) {
-                    val source = ImageDecoder.createSource(contentResolver, item.uri)
-                    ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
-                        decoder.setTargetSize(targetWidth, targetHeight)
-                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                    }
-                } else {
-                    @Suppress("DEPRECATION")
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    contentResolver.openInputStream(item.uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-                    val sample = calculateSample(bounds.outWidth, bounds.outHeight, targetWidth, targetHeight)
-                    @Suppress("DEPRECATION")
-                    contentResolver.openInputStream(item.uri)?.use {
-                        BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
-                    }
-                }
+                @Suppress("DEPRECATION")
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                contentResolver.openInputStream(item.uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                val rotated = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                    orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+                    orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+                    orientation == ExifInterface.ORIENTATION_TRANSVERSE
+                val rawTargetWidth = if (rotated) targetHeight else targetWidth
+                val rawTargetHeight = if (rotated) targetWidth else targetHeight
+                val sample = calculateSample(bounds.outWidth, bounds.outHeight, rawTargetWidth, rawTargetHeight)
+                @Suppress("DEPRECATION")
+                val decoded = contentResolver.openInputStream(item.uri)?.use {
+                    BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+                } ?: return@runCatching null
+                applyExifOrientation(decoded, orientation)
             }.getOrNull()
             if (bitmap != null) {
                 fullImageCache.put(key, bitmap)
@@ -1422,6 +2335,7 @@ class MainActivity : Activity() {
             android.view.WindowManager.LayoutParams.MATCH_PARENT
         )
         image.setMinimumScaleType(SubsamplingScaleImageView.SCALE_TYPE_CENTER_INSIDE)
+        image.setOrientation(exifOrientationDegrees(exifOrientation(item)))
         image.setImage(ImageSource.uri(item.uri.toString()))
         image.setOnClickListener { dialog.dismiss() }
 
@@ -1449,22 +2363,25 @@ class MainActivity : Activity() {
             append("文件名：${item.name}\n")
             append("大小：${formatBytes(item.sizeBytes)}\n")
             append("分辨率：${if (item.width > 0 && item.height > 0) "${item.width} × ${item.height}" else "未知"}\n")
-            append("拍摄时间：$date\n")
+            append("时间：$date\n")
             append("\n正在读取 EXIF 信息…")
         }
         infoText.text = basicInfo
         dialog.setContentView(view)
         dialog.show()
         thumbnailExecutor.execute {
-            val exifInfo = readExifDetails(item.uri)
+            val exifInfo = readExifDetails(item)
             runOnUiThread {
                 if (dialog.isShowing) infoText.text = basicInfo.removeSuffix("\n正在读取 EXIF 信息…") + "\n\n" + exifInfo
             }
         }
     }
 
-    private fun readExifDetails(uri: android.net.Uri): String = runCatching {
-        contentResolver.openInputStream(uri)?.use { input ->
+    private fun readExifDetails(item: MediaItem): String = runCatching {
+        val originalUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.setRequireOriginal(item.uri)
+        } else item.uri
+        contentResolver.openInputStream(originalUri)?.use { input ->
             val exif = ExifInterface(input)
             fun value(tag: String): String = exif.getAttribute(tag)?.takeIf { it.isNotBlank() } ?: "未知"
             val make = value(ExifInterface.TAG_MAKE)
@@ -1474,15 +2391,15 @@ class MainActivity : Activity() {
                 ?: exif.getAttribute("LensMake")?.takeIf { it.isNotBlank() }
                 ?: "未知"
             val fNumber = value(ExifInterface.TAG_F_NUMBER)
-            val exposure = value(ExifInterface.TAG_EXPOSURE_TIME)
+            val exposure = formatShutterSpeed(exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME))
             val iso = exif.getAttribute("PhotographicSensitivity")
                 ?.takeIf { it.isNotBlank() }
                 ?: exif.getAttribute("ISOSpeedRatings")?.takeIf { it.isNotBlank() }
                 ?: "未知"
-            val focalLength = value(ExifInterface.TAG_FOCAL_LENGTH)
+            val focalLength = formatFocalLength(exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH))
             val flash = value(ExifInterface.TAG_FLASH)
             val orientation = value(ExifInterface.TAG_ORIENTATION)
-            val location = readExifLocationText(exif)
+            val location = formatMediaStoreLocation(item) ?: readExifLocationText(exif)
             buildString {
                 append("拍摄设备：${if (make == "未知") model else "$make $model"}\n")
                 append("镜头型号：$lens\n")
@@ -1498,18 +2415,84 @@ class MainActivity : Activity() {
     }.getOrElse { "EXIF 信息不可用" }
 
     private fun readExifLocationText(exif: ExifInterface): String {
+        val coordinates = FloatArray(2)
+        if (exif.getLatLong(coordinates)) {
+            val lat = coordinates[0].toDouble()
+            val lon = coordinates[1].toDouble()
+            if ((lat != 0.0 || lon != 0.0) && lat in -90.0..90.0 && lon in -180.0..180.0) {
+                return String.format(Locale.getDefault(), "%.6f°, %.6f°", lat, lon)
+            }
+        }
         val latitude = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE)
         val longitude = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE)
         if (latitude.isNullOrBlank() || longitude.isNullOrBlank()) return "未知"
+        fun dms(value: String): Double? {
+            val parts = value.split(",")
+            if (parts.size < 3) return null
+            fun rational(text: String): Double? {
+                val pair = text.trim().split("/")
+                return runCatching {
+                    if (pair.size == 2) pair[0].trim().toDouble() / pair[1].trim().toDouble()
+                    else text.trim().toDouble()
+                }.getOrNull()
+            }
+            val degrees = rational(parts[0]) ?: return null
+            val minutes = rational(parts[1]) ?: return null
+            val seconds = rational(parts[2]) ?: return null
+            return degrees + minutes / 60.0 + seconds / 3600.0
+        }
+        var lat = dms(latitude) ?: return "未知"
+        var lon = dms(longitude) ?: return "未知"
+        if (lat == 0.0 && lon == 0.0) return "无 GPS 定位"
         val latRef = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE_REF).orEmpty()
         val lonRef = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF).orEmpty()
-        return "${latitude.trim()} ${latRef.trim()}, ${longitude.trim()} ${lonRef.trim()}"
+        if (latRef.equals("S", true)) lat = -lat
+        if (lonRef.equals("W", true)) lon = -lon
+        return String.format(Locale.getDefault(), "%.6f°, %.6f°", lat, lon)
+    }
+
+    private fun formatMediaStoreLocation(item: MediaItem): String? {
+        val lat = item.latitude ?: return null
+        val lon = item.longitude ?: return null
+        if (!lat.isFinite() || !lon.isFinite() ||
+            (lat == 0.0 && lon == 0.0) || lat !in -90.0..90.0 || lon !in -180.0..180.0
+        ) return null
+        return String.format(Locale.getDefault(), "%.6f°, %.6f°", lat, lon)
+    }
+
+    private fun parseExifRational(value: String?): Double? {
+        if (value.isNullOrBlank()) return null
+        val pair = value.trim().split("/")
+        return runCatching {
+            if (pair.size == 2) pair[0].trim().toDouble() / pair[1].trim().toDouble()
+            else value.trim().toDouble()
+        }.getOrNull()?.takeIf { it.isFinite() && it >= 0.0 }
+    }
+
+    private fun formatShutterSpeed(value: String?): String {
+        val seconds = parseExifRational(value) ?: return "未知"
+        if (seconds <= 0.0) return "未知"
+        if (seconds >= 1.0) {
+            val whole = seconds.toInt()
+            return if (kotlin.math.abs(seconds - whole) < 0.001) "$whole s"
+            else String.format(Locale.getDefault(), "%.2f s", seconds)
+        }
+        val denominator = (1.0 / seconds).let { kotlin.math.round(it).toInt().coerceAtLeast(1) }
+        return "1/$denominator s"
+    }
+
+    private fun formatFocalLength(value: String?): String {
+        val millimeters = parseExifRational(value) ?: return "未知"
+        val number = String.format(Locale.getDefault(), "%.2f", millimeters)
+            .trimEnd('0').trimEnd('.')
+        return "$number mm"
     }
 
     private fun openAlbumPicker() {
         val dialog = Dialog(this)
         val picker = LayoutInflater.from(this).inflate(R.layout.dialog_album_picker, null)
         val list = picker.findViewById<LinearLayout>(R.id.album_choice_list)
+        picker.findViewById<TextView>(R.id.album_picker_title).text = "选择相册"
         dialog.setContentView(picker)
         dialog.show()
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.BLACK))
@@ -1540,15 +2523,17 @@ class MainActivity : Activity() {
         dialog.dismiss()
         selectedAlbumId = album.id
         selectedAlbumName = album.name
-        albumView = null
+        invalidateAlbumCache()
         Thread {
             val selectedPhotos = repository.queryImages(bucketId = selectedAlbumId)
                 .filterNot { it.uri.toString() in trashStore.load() }
             runOnUiThread {
+                cleanYear = null
                 cleanMonth = null
                 allAlbumPhotos = selectedPhotos
                 photos = selectedPhotos
                 currentIndex = 0
+                saveBrowseState()
                 mode = Mode.ALBUM
                 renderAlbum()
             }
@@ -1556,6 +2541,11 @@ class MainActivity : Activity() {
     }
 
     private fun renderTrash() {
+        bottomNavigation.visibility = View.VISIBLE
+        content.setPadding(
+            (24 * resources.displayMetrics.density).toInt(), 0,
+            (24 * resources.displayMetrics.density).toInt(), 0
+        )
         mode = Mode.TRASH
         bottomNavigation.menu.findItem(R.id.nav_trash).isChecked = true
         title.text = "垃圾箱"
@@ -1563,17 +2553,110 @@ class MainActivity : Activity() {
         monthArrow.visibility = View.GONE
         similarityButton.visibility = View.GONE
         configureHeaderAction(calendar = false)
+        findViewById<MaterialButton>(R.id.hint_button).visibility = View.GONE
         headerLoading.visibility = View.VISIBLE
         content.removeAllViews()
         val session = ++trashSession
         Thread {
-            val pendingUris = trashStore.load()
-            val pending = repository.queryImages().filter { it.uri.toString() in pendingUris }
+            val pendingUris = trashStore.loadNewestFirst()
+            val pendingByUri = repository.queryImages().associateBy { it.uri.toString() }
+            val pending = pendingUris.mapNotNull { pendingByUri[it] }
             runOnUiThread {
                 if (session != trashSession || mode != Mode.TRASH) return@runOnUiThread
                 renderTrashContent(pending)
             }
         }.start()
+    }
+
+    private fun renderSettings() {
+        bottomNavigation.visibility = View.VISIBLE
+        content.setPadding(
+            (24 * resources.displayMetrics.density).toInt(), 0,
+            (24 * resources.displayMetrics.density).toInt(), 0
+        )
+        mode = Mode.SETTINGS
+        bottomNavigation.menu.findItem(R.id.nav_settings).isChecked = true
+        title.text = "设置"
+        subtitle.text = "后台缓存"
+        monthHeader.visibility = View.VISIBLE
+        monthHeader.isEnabled = false
+        monthArrow.visibility = View.GONE
+        similarityButton.visibility = View.GONE
+        findViewById<MaterialButton>(R.id.hint_button).visibility = View.GONE
+        headerLoading.visibility = View.GONE
+        content.removeAllViews()
+
+        val view = LayoutInflater.from(this).inflate(R.layout.view_settings, content, false)
+        settingsView = view
+        val clearCacheButton = view.findViewById<MaterialButton>(R.id.clear_cache_button)
+        val rebuildCacheButton = view.findViewById<MaterialButton>(R.id.rebuild_cache_button)
+        val cacheSwitch = view.findViewById<MaterialSwitch>(R.id.background_cache_switch)
+        cacheSwitch.isChecked = getPreferences(MODE_PRIVATE)
+            .getBoolean("background_cache_enabled", false)
+        cacheSwitch.setOnCheckedChangeListener { _, enabled ->
+            getPreferences(MODE_PRIVATE).edit()
+                .putBoolean("background_cache_enabled", enabled)
+                .apply()
+            if (enabled) {
+                if (Build.VERSION.SDK_INT >= 33 &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    requestNotificationPermissionIfNeeded()
+                } else {
+                    maybeStartBackgroundCacheBuild()
+                }
+            } else {
+                stopBackgroundCacheBuild()
+            }
+        }
+        clearCacheButton.setOnClickListener {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("清除缓存")
+                .setMessage("将删除所有照片哈希缓存，但不会删除照片。确定继续吗？")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("清除") { _, _ ->
+                    stopBackgroundCacheBuild()
+                    cacheExecutor.execute {
+                        hashCache.clearAll()
+                        runOnUiThread {
+                            if (mode == Mode.SETTINGS) updateSettingsStats(view)
+                            showToast("缓存已清除")
+                        }
+                    }
+                }
+                .show()
+        }
+        rebuildCacheButton.setOnClickListener {
+            if (!getPreferences(MODE_PRIVATE).getBoolean("background_cache_enabled", false)) {
+                showToast("请先启用后台构建缓存")
+                return@setOnClickListener
+            }
+            stopBackgroundCacheBuild()
+            maybeStartBackgroundCacheBuild(showCompletionToast = true)
+            updateSettingsStats(view)
+            showToast("已开始增量刷新缓存")
+        }
+        content.addView(view)
+        setCacheActionButtonsEnabled(!cacheBuildRunning.get())
+        updateSettingsStats(view)
+    }
+
+    private fun setCacheActionButtonsEnabled(enabled: Boolean) {
+        val view = settingsView ?: return
+        if (view.parent == null || mode != Mode.SETTINGS) return
+        view.findViewById<MaterialButton>(R.id.clear_cache_button)?.isEnabled = enabled
+        view.findViewById<MaterialButton>(R.id.rebuild_cache_button)?.isEnabled = enabled
+    }
+
+    private fun updateSettingsStats(view: View) {
+        cacheExecutor.execute {
+            val stats = hashCache.stats()
+            runOnUiThread {
+                if (mode != Mode.SETTINGS || view.parent == null) return@runOnUiThread
+                view.findViewById<TextView>(R.id.cache_count).text = "已缓存照片：${stats.count} 张"
+                view.findViewById<TextView>(R.id.cache_size).text = "缓存占用空间：${formatBytes(stats.bytes)}"
+            }
+        }
     }
 
     private fun renderTrashContent(pending: List<MediaItem>) {
@@ -1582,12 +2665,21 @@ class MainActivity : Activity() {
         subtitle.text = "${pending.size} 张 · ${formatBytes(pending.sumOf { it.sizeBytes })}"
 
         if (pending.isEmpty()) {
-            addEmpty("垃圾箱是空的", "上滑照片后，它们会出现在这里")
+            val prefs = getPreferences(MODE_PRIVATE)
+            val cleanedCount = prefs.getInt("permanently_deleted_count", 0)
+            val cleanedBytes = prefs.getLong("permanently_deleted_bytes", 0L)
+            addEmpty("垃圾箱是空的", "累计清理 ${cleanedCount} 张照片，释放 ${formatBytes(cleanedBytes)} 空间")
             return
         }
 
         val view = LayoutInflater.from(this).inflate(R.layout.view_trash, content, false)
         val list = view.findViewById<LinearLayout>(R.id.trash_list)
+        list.layoutTransition = LayoutTransition().apply {
+            setDuration(110L)
+            enableTransitionType(LayoutTransition.DISAPPEARING)
+            enableTransitionType(LayoutTransition.CHANGING)
+        }
+        val visibleItems = pending.toMutableList()
         pending.forEach { item ->
             val row = LayoutInflater.from(this).inflate(R.layout.item_trash, list, false)
             val thumb = row.findViewById<ImageView>(R.id.thumb)
@@ -1597,13 +2689,73 @@ class MainActivity : Activity() {
             row.findViewById<TextView>(R.id.name).text = "$displayName\n${formatBytes(item.sizeBytes)}"
             row.setOnClickListener { showPreview(item) }
             row.findViewById<MaterialButton>(R.id.restore).setOnClickListener {
-                restoreFromTrash(item)
-                showToast("已恢复照片")
+                if (!row.isEnabled) return@setOnClickListener
+                row.isEnabled = false
+                animateTrashRowOut(row) {
+                    restoreFromTrash(item, render = false)
+                    visibleItems.removeAll { it.uri == item.uri }
+                    list.removeView(row)
+                    updateTrashSummary(visibleItems)
+                    if (visibleItems.isEmpty()) renderTrashContent(emptyList())
+                }
             }
             list.addView(row)
         }
-        view.findViewById<MaterialButton>(R.id.delete_all_button).setOnClickListener { permanentlyDelete(pending) }
+        view.findViewById<MaterialButton>(R.id.delete_all_button).setOnClickListener {
+            if (visibleItems.isNotEmpty()) permanentlyDelete(visibleItems)
+        }
         content.addView(view)
+    }
+
+    private fun updateTrashSummary(items: List<MediaItem>) {
+        subtitle.text = "${items.size} 张 · ${formatBytes(items.sumOf { it.sizeBytes })}"
+    }
+
+    private fun animateTrashRowOut(row: View, onEnd: () -> Unit) {
+        val distance = (row.width.takeIf { it > 0 } ?: content.width).toFloat()
+        row.animate()
+            .translationX(-distance)
+            .alpha(0f)
+            .setDuration(260L)
+            .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f))
+            .withEndAction {
+                row.animate().cancel()
+                onEnd()
+            }
+            .start()
+    }
+
+    private fun animateAllTrashRowsOut(onEnd: () -> Unit) {
+        val list = content.findViewById<LinearLayout>(R.id.trash_list)
+        if (list == null || list.childCount == 0) {
+            onEnd()
+            return
+        }
+        val rows = (0 until list.childCount).map { list.getChildAt(it) }
+        rows.forEach { it.isEnabled = false }
+        // Remove from the bottom upward so the visible stack closes naturally
+        // toward the top instead of making the first row wait for every row.
+        list.layoutTransition = null
+        var remaining = rows.size
+        var finished = false
+        rows.asReversed().forEachIndexed { reverseIndex, row ->
+            val delay = (reverseIndex * 14L).coerceAtMost(140L)
+            row.animate()
+                .translationY(-((row.height.takeIf { it > 0 } ?: (row.resources.displayMetrics.density * 96f).toInt()).toFloat()))
+                .alpha(0f)
+                .setStartDelay(delay)
+                .setDuration(220L)
+                .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f))
+                .withEndAction {
+                    if (row.parent == list) list.removeView(row)
+                    remaining--
+                    if (remaining == 0 && !finished) {
+                        finished = true
+                        onEnd()
+                    }
+                }
+                .start()
+        }
     }
 
     private fun addEmpty(emptyTitle: String, emptySubtitle: String) {
@@ -1624,6 +2776,8 @@ class MainActivity : Activity() {
         } else null
         lastAction = Action(item, currentIndex, similarityGroupIndex, similarPhoto)
         trashStore.add(item.uri)
+        // 相册页面可能保留了已异步加载的旧缩略图，删除后必须使其失效并重新分页加载。
+        invalidateAlbumCache()
         allAlbumPhotos = allAlbumPhotos.filterNot { it.uri == item.uri }
         if (similarityMode) {
             val session = similaritySession
@@ -1671,12 +2825,12 @@ class MainActivity : Activity() {
             photos = filteredCleanPhotos()
             currentIndex = action.oldIndex
         }
-        albumView = null
+        invalidateAlbumCache()
         lastAction = null
         renderCurrent()
     }
 
-    private fun restoreFromTrash(item: MediaItem) {
+    private fun restoreFromTrash(item: MediaItem, render: Boolean = true) {
         trashStore.remove(item.uri)
         if (similarityMode && lastAction?.item?.uri == item.uri) {
             undo()
@@ -1686,20 +2840,26 @@ class MainActivity : Activity() {
             .filterNot { it.uri.toString() in trashStore.load() }
         photos = filteredCleanPhotos()
         albumView = null
-        renderCurrent()
+        if (render) renderCurrent()
     }
 
     private fun progressText(): String {
         if (photos.isEmpty()) {
-            val completed = lastAction?.oldIndex?.plus(1)
-            return if (completed != null) "$completed/$completed" else "0/0"
+            return "0/0"
         }
         return "${(currentIndex + 1).coerceAtMost(photos.size)}/${photos.size}"
     }
 
     private fun fitCardToPhoto(card: View, item: MediaItem?, stack: FrameLayout) {
         if (item == null || item.width <= 0 || item.height <= 0 || stack.width <= 0 || stack.height <= 0) return
-        val ratio = item.height.toFloat() / item.width.toFloat()
+        val orientation = exifOrientation(item)
+        val rotated = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+            orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+            orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+            orientation == ExifInterface.ORIENTATION_TRANSVERSE
+        val orientedWidth = if (rotated) item.height else item.width
+        val orientedHeight = if (rotated) item.width else item.height
+        val ratio = orientedHeight.toFloat() / orientedWidth.toFloat()
         var width = stack.width
         var height = (width * ratio).toInt()
         if (height > stack.height) {
@@ -1708,6 +2868,61 @@ class MainActivity : Activity() {
         }
         card.layoutParams = FrameLayout.LayoutParams(width, height, android.view.Gravity.CENTER)
         card.requestLayout()
+    }
+
+    private fun cacheExifOrientation(item: MediaItem) {
+        if (exifOrientationCache.get(item.uri.toString()) == null) exifOrientation(item)
+    }
+
+    private fun exifOrientation(item: MediaItem): Int {
+        val key = item.uri.toString()
+        exifOrientationCache.get(key)?.let { return it }
+        val orientation = runCatching {
+            contentResolver.openInputStream(item.uri)?.use { input ->
+                ExifInterface(input).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        exifOrientationCache.put(key, orientation)
+        return orientation
+    }
+
+    private fun exifOrientationDegrees(orientation: Int): Int = when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90,
+        ExifInterface.ORIENTATION_TRANSPOSE -> 90
+        ExifInterface.ORIENTATION_ROTATE_180 -> 180
+        ExifInterface.ORIENTATION_ROTATE_270,
+        ExifInterface.ORIENTATION_TRANSVERSE -> 270
+        else -> 0
+    }
+
+    private fun applyExifOrientation(bitmap: android.graphics.Bitmap, orientation: Int): android.graphics.Bitmap {
+        if (orientation == ExifInterface.ORIENTATION_NORMAL || orientation == ExifInterface.ORIENTATION_UNDEFINED) {
+            return bitmap
+        }
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.setRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.setRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
+            else -> return bitmap
+        }
+        return runCatching {
+            android.graphics.Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                .also { if (it !== bitmap) bitmap.recycle() }
+        }.getOrDefault(bitmap)
     }
 
     private enum class Swipe { UP, LEFT, RIGHT }
@@ -1785,26 +3000,80 @@ class MainActivity : Activity() {
     private fun permanentlyDelete(items: List<MediaItem>) {
         if (items.isEmpty()) return
         val uris = items.map { it.uri }
+        pendingDeleteUris = uris
+        pendingDeleteBytes = items.sumOf { it.sizeBytes }
         if (Build.VERSION.SDK_INT >= 30) {
             val intent = MediaStore.createDeleteRequest(contentResolver, uris)
             startIntentSenderForResult(intent.intentSender, deleteRequest, null, 0, 0, 0)
         } else {
-            val deleted = uris.count { runCatching { contentResolver.delete(it, null, null) }.getOrDefault(0) > 0 }
+            val deletedItems = items.filter {
+                runCatching { contentResolver.delete(it.uri, null, null) }.getOrDefault(0) > 0
+            }
+            val deleted = deletedItems.size
+            recordPermanentCleanup(deleted, deletedItems.sumOf { it.sizeBytes })
+            uris.forEach(hashCache::remove)
+            pendingDeleteUris = emptyList()
+            pendingDeleteBytes = 0L
             trashStore.clear()
-            refresh()
-            showToast("已删除 $deleted 张照片")
+            animateAllTrashRowsOut {
+                if (mode == Mode.TRASH) renderTrashContent(emptyList())
+                showToast("已删除 $deleted 张照片")
+            }
         }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == deleteRequest && resultCode == RESULT_OK) {
+            val deletedCount = pendingDeleteUris.size
+            val deletedBytes = pendingDeleteBytes
+            recordPermanentCleanup(deletedCount, deletedBytes)
+            pendingDeleteUris.forEach(hashCache::remove)
+            pendingDeleteUris = emptyList()
+            pendingDeleteBytes = 0L
             trashStore.clear()
-            refresh()
-            showToast("删除完成")
+            animateAllTrashRowsOut {
+                if (mode == Mode.TRASH) renderTrashContent(emptyList())
+                showToast("删除完成")
+            }
         } else if (requestCode == deleteRequest) {
+            pendingDeleteUris = emptyList()
+            pendingDeleteBytes = 0L
             showToast("已取消删除")
+        } else if (requestCode == moveRequest) {
+            val items = pendingMoveItems
+            val path = pendingMoveRelativePath
+            pendingMoveItems = emptyList()
+            pendingMoveRelativePath = null
+            if (resultCode == RESULT_OK && path != null) {
+                performMoveSelectedPhotos(items, path)
+            } else {
+                showToast("已取消移动")
+            }
         }
+    }
+
+    override fun onBackPressed() {
+        if (mode == Mode.ALBUM && albumSelectionMode) {
+            exitAlbumSelectionMode()
+            return
+        }
+        super.onBackPressed()
+    }
+
+    private fun recordPermanentCleanup(count: Int, bytes: Long) {
+        if (count <= 0) return
+        val prefs = getPreferences(MODE_PRIVATE)
+        prefs.edit()
+            .putInt(
+                "permanently_deleted_count",
+                prefs.getInt("permanently_deleted_count", 0) + count
+            )
+            .putLong(
+                "permanently_deleted_bytes",
+                prefs.getLong("permanently_deleted_bytes", 0L) + bytes
+            )
+            .apply()
     }
 
     private fun showMessage(message: String) {
@@ -1839,9 +3108,13 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        mediaStoreHandler.removeCallbacks(mediaStoreRefreshRunnable)
+        stopBackgroundCacheBuild()
         thumbnailExecutor.shutdownNow()
         fullImageExecutor.shutdownNow()
         similarityExecutor.shutdownNow()
+        cacheExecutor.shutdownNow()
+        hashCache.close()
         super.onDestroy()
     }
 }

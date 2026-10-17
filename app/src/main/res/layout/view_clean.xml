@@ -78,14 +78,14 @@
             app:iconGravity="textStart"
             app:iconPadding="0dp" />
         <com.google.android.material.button.MaterialButton
-            android:id="@+id/undo_button"
+            android:id="@+id/move_current_button"
             style="@style/Widget.Material3.Button.OutlinedButton"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
             android:layout_weight="1"
-            android:contentDescription="撤销"
-            app:icon="@drawable/ic_undo"
+            android:contentDescription="移动到相册"
+            app:icon="@drawable/ic_move"
             app:iconGravity="textStart"
             app:iconPadding="0dp"
             app:iconSize="24dp" />

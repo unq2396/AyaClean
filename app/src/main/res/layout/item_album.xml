@@ -10,12 +10,24 @@
     app:cardElevation="0dp"
     app:strokeColor="#FFFFFFFF"
     app:strokeWidth="1dp">
-    <ImageView
-        android:id="@+id/album_item_image"
+    <FrameLayout
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:adjustViewBounds="true"
-        android:background="#08090B"
-        android:contentDescription="照片"
-        android:scaleType="centerCrop" />
+        android:layout_height="match_parent">
+        <ImageView
+            android:id="@+id/album_item_image"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:adjustViewBounds="true"
+            android:background="#08090B"
+            android:contentDescription="照片"
+            android:scaleType="centerCrop" />
+        <CheckBox
+            android:id="@+id/album_item_check"
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_gravity="top|end"
+            android:layout_margin="4dp"
+            android:buttonTint="@color/album_checkbox_tint"
+            android:visibility="gone" />
+    </FrameLayout>
 </com.google.android.material.card.MaterialCardView>

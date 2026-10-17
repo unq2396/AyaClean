@@ -7,6 +7,7 @@ import android.graphics.ImageDecoder
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import android.util.Size
 import kotlin.math.abs
 import kotlin.math.cos
@@ -35,6 +36,7 @@ data class SimilarDetectionSession(
 
 class SimilarityDetector(private val context: Context) {
     private val locationCache = HashMap<String, Pair<Double, Double>?>()
+    private val hashCache = PhotoHashCache(context)
 
     fun detect(
         source: List<MediaItem>,
@@ -47,7 +49,9 @@ class SimilarityDetector(private val context: Context) {
         val hashes = HashMap<String, Long>()
         val ordered = source.sortedByDescending { it.dateTaken }
         ordered.forEachIndexed { index, item ->
-            val hash = hashes.getOrPut(item.uri.toString()) { perceptualHash(item.uri) }
+            val hash = hashes.getOrPut(item.uri.toString()) {
+                hashCache.getValidHash(item) ?: perceptualHash(item.uri).also { hashCache.put(item, it) }
+            }
             val match = groups.firstOrNull { group ->
                 val representative = group.photos.first().item
                 val sameTime = timeMinutes <= 0 ||
@@ -118,25 +122,43 @@ class SimilarityDetector(private val context: Context) {
     private fun locationOf(item: MediaItem): Pair<Double, Double>? {
         val key = item.uri.toString()
         if (locationCache.containsKey(key)) return locationCache[key]
-        val result = if (item.latitude != null && item.longitude != null) {
-            item.latitude to item.longitude
-        } else {
-            readExifLocation(item.uri)
-        }
+        // MediaStore 对无定位照片常返回 0.0/0.0，不能把它当成真实坐标。
+        val itemLatitude = item.latitude
+        val itemLongitude = item.longitude
+        val mediaLocation = if (itemLatitude != null && itemLongitude != null &&
+            itemLatitude.isFinite() && itemLongitude.isFinite() &&
+            (itemLatitude != 0.0 || itemLongitude != 0.0) &&
+            itemLatitude in -90.0..90.0 && itemLongitude in -180.0..180.0
+        ) itemLatitude to itemLongitude else null
+        val result = mediaLocation ?: readExifLocation(item.uri)
         locationCache[key] = result
         return result
     }
 
     private fun readExifLocation(uri: Uri): Pair<Double, Double>? = runCatching {
-        context.contentResolver.openInputStream(uri)?.use { input ->
+        val originalUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.setRequireOriginal(uri)
+        } else uri
+        context.contentResolver.openInputStream(originalUri)?.use { input ->
             val exif = ExifInterface(input)
+            val coordinates = FloatArray(2)
+            if (exif.getLatLong(coordinates)) {
+                val lat = coordinates[0].toDouble()
+                val lon = coordinates[1].toDouble()
+                if ((lat != 0.0 || lon != 0.0) && lat in -90.0..90.0 && lon in -180.0..180.0) {
+                    return@use lat to lon
+                }
+            }
             val lat = dms(exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE))
             val lon = dms(exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE))
             if (lat == null || lon == null) return@use null
             val latRef = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE_REF)
             val lonRef = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF)
-            (if (latRef.equals("S", true)) -lat else lat) to
-                (if (lonRef.equals("W", true)) -lon else lon)
+            val signedLat = if (latRef.equals("S", true)) -lat else lat
+            val signedLon = if (lonRef.equals("W", true)) -lon else lon
+            if ((signedLat == 0.0 && signedLon == 0.0) ||
+                signedLat !in -90.0..90.0 || signedLon !in -180.0..180.0
+            ) null else signedLat to signedLon
         }
     }.getOrNull()
 

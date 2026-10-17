@@ -4,7 +4,7 @@
     android:id="@+id/photo_card"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    app:cardCornerRadius="24dp"
+    app:cardCornerRadius="0dp"
     app:cardElevation="3dp"
     app:strokeColor="#30323A"
     app:strokeWidth="1dp">
