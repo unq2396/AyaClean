@@ -7,9 +7,9 @@
 
     <application
         android:allowBackup="true"
-        android:icon="@drawable/qcleaner_icon"
-        android:label="QCleaner"
-        android:roundIcon="@drawable/qcleaner_icon"
+        android:icon="@drawable/ayaclean_icon"
+        android:label="@string/app_name"
+        android:roundIcon="@drawable/ayaclean_icon"
         android:supportsRtl="true"
         android:theme="@style/Theme.QCleaner">
         <activity

@@ -8,8 +8,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.animation.AnimatorListenerAdapter
 import android.animation.AnimatorSet
+import android.animation.ArgbEvaluator
 import android.animation.LayoutTransition
 import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.Intent
 import android.database.ContentObserver
 import android.content.res.ColorStateList
@@ -48,6 +50,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
@@ -104,10 +108,13 @@ class MainActivity : Activity() {
     private var similarityIndicatorX: Float? = null
     private var albumGrid: GridLayout? = null
     private var albumScroll: ScrollView? = null
+    private var albumRecycler: RecyclerView? = null
+    private var albumAdapter: AlbumAdapter? = null
     private var albumLoading: View? = null
     private var albumOffset = 0
     private var albumHasMore = true
     private var albumLoadingNow = false
+    private var albumPageAppending = false
     private var albumDateWindowMode = false
     private var albumWindowLoading = false
     private var albumWindowCanLoadOlder = true
@@ -117,6 +124,7 @@ class MainActivity : Activity() {
     private var albumUserTouching = false
     private var albumSession = 0
     private var albumTargetUri: String? = null
+    private var albumHighlightUri: String? = null
     private var similarityAlbumTargetGroup: View? = null
     private var similarityAlbumGroupsContainer: LinearLayout? = null
     private var similarityAlbumLoadedGroups = 0
@@ -140,8 +148,19 @@ class MainActivity : Activity() {
     private var selectedAlbumId: String? = null
     private var selectedAlbumName = "全部照片"
     private var browseStateRestored = false
-    private val albumPageSize = 48
+    private val albumPageSize = 24
     private val thumbnailExecutor: ExecutorService = Executors.newFixedThreadPool(3)
+    // 相册滚动期间只创建占位框，缩略图在手指松开后串行绑定，避免解码和
+    // setImageBitmap 在滚动帧中争抢主线程时间。
+    private data class ThumbnailRequest(
+        val imageView: ImageView,
+        val item: MediaItem,
+        val width: Int,
+        val height: Int
+    )
+    private val albumThumbnailQueue = java.util.ArrayDeque<ThumbnailRequest>()
+    private var albumThumbnailPumpPosted = false
+    private var albumThumbnailInFlight = 0
     private val fullImageExecutor: ExecutorService = Executors.newFixedThreadPool(2)
     private val thumbnailCache = object : LruCache<String, android.graphics.Bitmap>(12 * 1024) {
         override fun sizeOf(key: String, value: android.graphics.Bitmap): Int = value.byteCount / 1024
@@ -166,6 +185,7 @@ class MainActivity : Activity() {
     private val mediaStoreHandler = Handler(Looper.getMainLooper())
     private var mediaStoreObserver: ContentObserver? = null
     private var mediaStoreRefreshPending = false
+    private val exifOrderingRunning = AtomicBoolean(false)
 
     private enum class Mode { CLEAN, ALBUM, TRASH, SETTINGS }
     private data class Action(
@@ -175,8 +195,59 @@ class MainActivity : Activity() {
         val similarPhoto: SimilarPhoto? = null
     )
 
+    private inner class AlbumAdapter : RecyclerView.Adapter<AlbumAdapter.Holder>() {
+        inner class Holder(val view: View) : RecyclerView.ViewHolder(view)
+
+        override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int): Holder {
+            return Holder(LayoutInflater.from(parent.context).inflate(R.layout.item_album, parent, false))
+        }
+
+        override fun getItemCount(): Int = albumItems.size
+
+        override fun onBindViewHolder(holder: Holder, position: Int) {
+            val item = albumItems.getOrNull(position) ?: return
+            val card = holder.view.findViewById<MaterialCardView>(R.id.album_item_card)
+            val image = holder.view.findViewById<ImageView>(R.id.album_item_image)
+            val cellSize = resources.displayMetrics.widthPixels / 4
+            holder.view.layoutParams = RecyclerView.LayoutParams(cellSize, cellSize)
+            card.tag = item.uri.toString()
+            loadThumbnailAsync(image, item, cellSize, cellSize, defer = true)
+            val selected = item.uri.toString() == albumHighlightUri
+            val checked = albumSelectionMode && item.uri.toString() in selectedAlbumUris
+            card.strokeWidth = when {
+                checked -> (3 * resources.displayMetrics.density).toInt()
+                selected -> 5
+                else -> 0
+            }
+            card.strokeColor = when {
+                checked -> Color.rgb(70, 145, 255)
+                selected -> getColor(R.color.qcleaner_accent)
+                else -> Color.TRANSPARENT
+            }
+            bindAlbumSelectionCell(item, holder.view, card) { navigateTo(item) }
+        }
+
+        fun append(items: List<MediaItem>) {
+            val start = albumItems.size
+            albumItems.addAll(items)
+            notifyItemRangeInserted(start, items.size)
+        }
+
+        fun prepend(items: List<MediaItem>) {
+            albumItems.addAll(0, items)
+            notifyItemRangeInserted(0, items.size)
+        }
+
+        fun refresh() = notifyDataSetChanged()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Do not let Android show the previous photo as a task snapshot while
+        // the activity is being launched again.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            setRecentsScreenshotEnabled(false)
+        }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = getColor(R.color.qcleaner_background)
         window.navigationBarColor = getColor(R.color.qcleaner_background)
@@ -185,6 +256,9 @@ class MainActivity : Activity() {
         root = findViewById(R.id.root)
         content = findViewById(R.id.content)
         bottomNavigation = findViewById(R.id.bottom_navigation)
+        // Use the shared maple-red tint directly; disable Material's default
+        // purple active-indicator so it cannot override the app palette.
+        bottomNavigation.isItemActiveIndicatorEnabled = false
         title = findViewById(R.id.title)
         subtitle = findViewById(R.id.subtitle)
         monthHeader = findViewById(R.id.month_header)
@@ -223,7 +297,10 @@ class MainActivity : Activity() {
                         similarityButton.visibility = View.VISIBLE
                         renderClean()
                     }
-                    .show()
+                    .create().also { dialog ->
+                        dialog.show()
+                        tintMaterialDialogButtons(dialog)
+                    }
             } else if (mode == Mode.CLEAN) {
                 showSimilarityConfig()
             }
@@ -262,6 +339,10 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        // Reveal the page only after the activity is active again. This keeps
+        // the system task snapshot from capturing or restoring a photo frame.
+        content.visibility = View.VISIBLE
         if (mediaStoreObserver == null) {
             mediaStoreObserver = object : ContentObserver(mediaStoreHandler) {
                 override fun onChange(selfChange: Boolean, uri: android.net.Uri?) {
@@ -278,6 +359,9 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        // Prevent the last photo from being used as the launch/task snapshot.
+        content.visibility = View.INVISIBLE
         mediaStoreRefreshPending = false
         mediaStoreHandler.removeCallbacks(mediaStoreRefreshRunnable)
         mediaStoreObserver?.let(contentResolver::unregisterContentObserver)
@@ -467,8 +551,14 @@ class MainActivity : Activity() {
 
         allAlbumPhotos = repository.queryImages(bucketId = null)
             .filterNot { it.uri.toString() in trash }
+        selectedAlbumId = null
+        selectedAlbumName = "全部照片"
         photos = filteredCleanPhotos()
-        currentIndex = 0
+        // The all-photos view has no bucket id, so restore the photo URI
+        // independently instead of falling back to the newest photo.
+        currentIndex = savedPhotoUri?.let { uri ->
+            photos.indexOfFirst { it.uri.toString() == uri }.takeIf { it >= 0 }
+        } ?: 0
     }
 
     private fun saveBrowseState() {
@@ -486,8 +576,14 @@ class MainActivity : Activity() {
         albumView = null
         albumGrid = null
         albumScroll = null
+        albumRecycler = null
+        albumAdapter = null
         albumItems.clear()
+        albumPageAppending = false
+        albumThumbnailQueue.clear()
+        albumThumbnailPumpPosted = false
         albumTargetUri = null
+        albumHighlightUri = null
         similarityAlbumTargetGroup = null
         similarityAlbumGroupsContainer = null
         similarityAlbumLoadedGroups = 0
@@ -606,6 +702,10 @@ class MainActivity : Activity() {
         val oldContent = if (preserveCleanPage && mode == Mode.CLEAN) content.getChildAt(0) else null
         preserveCleanPage = false
         mode = Mode.CLEAN
+        scheduleExifDateEnrichment()
+        photos.getOrNull(currentIndex)?.let { current ->
+            albumHighlightUri = current.uri.toString()
+        }
         saveBrowseState()
         bottomNavigation.menu.findItem(R.id.nav_clean).isChecked = true
         title.text = if (similarityMode) "相似照片检测" else getString(R.string.app_name)
@@ -685,6 +785,8 @@ class MainActivity : Activity() {
         val trashCurrentButton = view.findViewById<MaterialButton>(R.id.trash_current_button)
         val shareButton = view.findViewById<MaterialButton>(R.id.share_button)
         val nextButton = view.findViewById<MaterialButton>(R.id.next_button)
+        listOf(previousButton, trashCurrentButton, shareButton, moveCurrentButton, nextButton)
+            .forEach(::installCleanButtonFeedback)
         previousButton.isEnabled = previous != null
         nextButton.isEnabled = true
         trashCurrentButton.isEnabled = true
@@ -774,6 +876,46 @@ class MainActivity : Activity() {
         content.addView(view)
     }
 
+    private fun installCleanButtonFeedback(button: MaterialButton) {
+        button.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    animateCleanButtonColor(button, getColor(R.color.qcleaner_accent), 70L)
+                    view.animate()
+                        .scaleX(0.94f)
+                        .scaleY(0.94f)
+                        .setDuration(70L)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    animateCleanButtonColor(button, Color.WHITE, 150L)
+                    view.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(150L)
+                        .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
+                        .start()
+                }
+            }
+            false
+        }
+    }
+
+    private fun animateCleanButtonColor(button: MaterialButton, target: Int, duration: Long) {
+        val start = button.currentTextColor
+        ValueAnimator.ofObject(ArgbEvaluator(), start, target).apply {
+            this.duration = duration
+            addUpdateListener { animator ->
+                val color = animator.animatedValue as Int
+                button.setTextColor(color)
+                button.strokeColor = ColorStateList.valueOf(color)
+                button.iconTint = ColorStateList.valueOf(color)
+            }
+            start()
+        }
+    }
+
     private fun showSimilarityConfig() {
         val prefs = getPreferences(MODE_PRIVATE)
         val savedTimeEnabled = prefs.getBoolean("similar_time_enabled", true)
@@ -789,7 +931,16 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 12, 24, 12)
         }
-        val timeSwitch = android.widget.Switch(this).apply { text = "启用时间范围检测"; isChecked = savedTimeEnabled }
+        val accent = getColor(R.color.qcleaner_accent)
+        val timeSwitch = android.widget.Switch(this).apply {
+            text = "启用时间范围检测"
+            isChecked = savedTimeEnabled
+            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+            trackTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(accent, 0x6678A0A0.toInt())
+            )
+        }
         fun nearestIndex(values: IntArray, value: Int): Int = values.indices.minByOrNull {
             kotlin.math.abs(values[it] - value)
         } ?: 0
@@ -799,6 +950,8 @@ class MainActivity : Activity() {
         val timeSeek = android.widget.SeekBar(this).apply {
             max = timeOptions.lastIndex
             progress = initialTimeIndex
+            progressTintList = ColorStateList.valueOf(accent)
+            thumbTintList = ColorStateList.valueOf(accent)
             setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: android.widget.SeekBar?, value: Int, fromUser: Boolean) {
                     timeValue.text = "时间范围：${timeLabels[value.coerceIn(timeLabels.indices)]}"
@@ -807,11 +960,21 @@ class MainActivity : Activity() {
                 override fun onStopTrackingTouch(bar: android.widget.SeekBar?) = Unit
             })
         }
-        val placeSwitch = android.widget.Switch(this).apply { text = "启用地点范围检测"; isChecked = savedPlaceEnabled }
+        val placeSwitch = android.widget.Switch(this).apply {
+            text = "启用地点范围检测"
+            isChecked = savedPlaceEnabled
+            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+            trackTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(accent, 0x6678A0A0.toInt())
+            )
+        }
         val placeValue = TextView(this).apply { text = "地点范围：${placeLabels[initialPlaceIndex]}"; setTextColor(Color.WHITE) }
         val placeSeek = android.widget.SeekBar(this).apply {
             max = placeOptions.lastIndex
             progress = initialPlaceIndex
+            progressTintList = ColorStateList.valueOf(accent)
+            thumbTintList = ColorStateList.valueOf(accent)
             setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: android.widget.SeekBar?, value: Int, fromUser: Boolean) {
                     placeValue.text = "地点范围：${placeLabels[value.coerceIn(placeLabels.indices)]}"
@@ -824,6 +987,8 @@ class MainActivity : Activity() {
         val thresholdSeek = android.widget.SeekBar(this).apply {
             max = 45
             progress = savedThreshold - 50
+            progressTintList = ColorStateList.valueOf(accent)
+            thumbTintList = ColorStateList.valueOf(accent)
             setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: android.widget.SeekBar?, value: Int, fromUser: Boolean) { thresholdValue.text = "相似度阈值：${50 + value}%" }
                 override fun onStartTrackingTouch(bar: android.widget.SeekBar?) = Unit
@@ -844,7 +1009,7 @@ class MainActivity : Activity() {
         addSpaced(timeSwitch, 4); addSpaced(timeValue, 8); addSpaced(timeSeek, 2)
         addSpaced(placeSwitch, 18); addSpaced(placeValue, 8); addSpaced(placeSeek, 2)
         addSpaced(thresholdValue, 18); addSpaced(thresholdSeek, 2)
-        MaterialAlertDialogBuilder(this)
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("相似照片检测")
             .setView(box)
             .setNegativeButton("取消", null)
@@ -862,6 +1027,8 @@ class MainActivity : Activity() {
                 )
             }
             .show()
+        dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).setTextColor(accent)
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setTextColor(accent)
     }
 
     private fun startSimilarityDetection(timeMinutes: Int, distanceMeters: Int, threshold: Int) {
@@ -901,7 +1068,7 @@ class MainActivity : Activity() {
                         // 检测完成后不能复用普通模式的相册网格，必须重建分组相册。
                         invalidateAlbumCache()
                         similarityButton.backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
-                        similarityButton.iconTint = ColorStateList.valueOf(0xFF4CAF50.toInt())
+                        similarityButton.iconTint = ColorStateList.valueOf(getColor(R.color.qcleaner_accent))
                         renderClean()
                         showSimilarityResultDialog(detectionSourceCount, groups, timeMinutes, distanceMeters, threshold)
                     }
@@ -920,19 +1087,22 @@ class MainActivity : Activity() {
         val matchedPhotoCount = groups.sumOf { it.photos.size }
         val message = buildString {
             append("扫描照片：${sourceCount} 张\n")
-            append("相似照片组：${groups.size} 组\n")
+            append("相似组数：${groups.size} 组\n")
             append("匹配照片：${matchedPhotoCount} 张\n")
             append("\n匹配条件\n")
             if (timeMinutes > 0) append("时间范围：${formatTimeRange(timeMinutes)}\n")
             if (distanceMeters > 0) append("地点范围：${formatDistanceRange(distanceMeters)}\n")
-            append("相似度阈值：${threshold}%")
+            append("相似阈值：${threshold}%")
             if (groups.isEmpty()) append("\n\n未找到满足条件的相似照片")
         }
         MaterialAlertDialogBuilder(this)
             .setTitle("检测完成")
             .setMessage(message)
             .setPositiveButton("知道了", null)
-            .show()
+            .create().also { dialog ->
+                dialog.show()
+                tintMaterialDialogButtons(dialog)
+            }
     }
 
     private fun formatTimeRange(minutes: Int): String = when {
@@ -991,6 +1161,7 @@ class MainActivity : Activity() {
             if (mode == Mode.CLEAN) subtitle.text = cleanProgressText()
         }
         dialog.show()
+        tintMaterialDialogButtons(dialog)
     }
 
     private fun showYearMonthPicker(year: Int, months: List<Pair<Int, Int>>) {
@@ -1009,11 +1180,15 @@ class MainActivity : Activity() {
             .setOnDismissListener {
                 if (mode == Mode.CLEAN) subtitle.text = cleanProgressText()
             }
-            .show()
+            .create().also { dialog ->
+                dialog.show()
+                tintMaterialDialogButtons(dialog)
+            }
     }
 
     private fun applyCleanMonthSelection(selection: Pair<Int, Int>?, yearFilter: Int? = selection?.first) {
-        val currentUri = photos.getOrNull(currentIndex)?.uri
+        val currentUri = albumHighlightUri?.let { android.net.Uri.parse(it) }
+            ?: photos.getOrNull(currentIndex)?.uri
         cleanYear = yearFilter
         cleanMonth = selection
         photos = filteredCleanPhotos()
@@ -1383,11 +1558,16 @@ class MainActivity : Activity() {
             }
         val target = allAlbumPhotos[targetIndex]
         currentIndex = photos.indexOfFirst { it.uri == target.uri }.coerceAtLeast(0)
+        albumHighlightUri = target.uri.toString()
         albumTargetUri = target.uri.toString()
         val loadedIndex = albumItems.indexOfFirst { it.uri == target.uri }
         if (loadedIndex >= 0) {
+            albumRecycler?.let { recycler ->
+                (recycler.layoutManager as? GridLayoutManager)?.scrollToPositionWithOffset(loadedIndex, 0)
+                albumAdapter?.refresh()
+            }
             val cell = albumGrid?.getChildAt(loadedIndex)
-            if (cell != null) albumScroll?.scrollTo(0, cell.top)
+            if (cell != null) scrollAlbumChildIntoView(cell)
             syncAlbumCurrentPhoto()
             updateAlbumDate(albumScroll?.scrollY ?: 0)
         } else if (!albumLoadingNow) {
@@ -1410,6 +1590,7 @@ class MainActivity : Activity() {
             albumWindowOldestDate = page.minOfOrNull { it.dateTaken } ?: Long.MIN_VALUE
             albumWindowNewestDate = page.maxOfOrNull { it.dateTaken } ?: Long.MIN_VALUE
             albumItems.clear()
+            albumAdapter?.refresh()
             albumGrid?.removeAllViews()
             appendAlbumPage(page)
             syncAlbumCurrentPhoto()
@@ -1417,7 +1598,30 @@ class MainActivity : Activity() {
     }
 
     private fun renderAlbum() {
+        val enteringAlbumFromAnotherTab = mode != Mode.ALBUM
         mode = Mode.ALBUM
+        // Tab 切换不会一定收到 ScrollView 的 ACTION_UP，避免旧页面把
+        // 缩略图队列永久留在“用户仍在滑动”状态。
+        albumUserTouching = false
+        albumThumbnailPumpPosted = false
+        saveBrowseState()
+        val currentAlbumUri = photos.getOrNull(currentIndex)?.uri?.toString()
+        if (enteringAlbumFromAnotherTab && currentAlbumUri != null && albumView != null &&
+            albumItems.none { it.uri.toString() == currentAlbumUri }
+        ) {
+            // 复用窗口可能停留在旧月份；当前清理照片不在已加载窗口时，
+            // 先从当前筛选范围的首批数据重建，保证首次定位即可完成。
+            invalidateAlbumCache()
+        }
+        if (albumHighlightUri == null || photos.none { it.uri.toString() == albumHighlightUri }) {
+            albumHighlightUri = currentAlbumUri
+        }
+        if (enteringAlbumFromAnotherTab) {
+            // 进入相册时需要定位一次当前清理照片；分页过程中不再重复设置，
+            // 避免用户向下浏览时被拉回当前月份。
+            albumTargetUri = currentAlbumUri
+        }
+        scheduleExifDateEnrichment()
         bottomNavigation.menu.findItem(R.id.nav_album).isChecked = true
         title.text = "相册"
         monthHeader.visibility = View.VISIBLE
@@ -1459,23 +1663,52 @@ class MainActivity : Activity() {
             renderSimilarityAlbum()
             return
         }
+        // 清理页的年月筛选是相册页的同一数据范围。切换 Tab 或复用
+        // RecyclerView 时重新计算一次，避免沿用筛选前的旧 photos/分页缓存。
+        val currentUriBeforeScope = photos.getOrNull(currentIndex)?.uri
+        val scopedPhotos = filteredCleanPhotos()
+        photos = scopedPhotos
+        currentIndex = currentUriBeforeScope?.let { uri ->
+            scopedPhotos.indexOfFirst { it.uri == uri }.takeIf { it >= 0 }
+        } ?: currentIndex.coerceIn(0, scopedPhotos.size)
+        if (albumItems.isNotEmpty()) {
+            val allowedUris = scopedPhotos.asSequence().map { it.uri }.toHashSet()
+            val cachedScopeMismatch = albumItems.size > scopedPhotos.size ||
+                albumItems.any { it.uri !in allowedUris }
+            if (cachedScopeMismatch) invalidateAlbumCache()
+        }
         // 避免把用户手动翻过的大量分页 View 原样重新布局；重新进入时只重建当前照片附近窗口。
-        if (albumView != null && albumItems.size > albumPageSize * 3) {
+        if (albumRecycler == null && albumView != null && albumItems.size > albumPageSize * 3) {
             invalidateAlbumCache()
         }
         albumView?.let { cachedView ->
             content.addView(cachedView)
+            albumScroll = null
+            albumRecycler = cachedView.findViewById(R.id.album_recycler)
+            albumAdapter = albumRecycler?.adapter as? AlbumAdapter
+            // 复用相册页面时恢复尚未完成的缩略图队列；之前离开页面会让
+            // 队列停在旧 ScrollView 上，回来后占位图不会再触发加载。
+            albumThumbnailQueue.clear()
+            albumThumbnailPumpPosted = false
+            resumeAlbumThumbnailQueue()
             updateAlbumSelectionLayout(cachedView)
             syncAlbumCurrentPhoto()
             updateAlbumSelectionCells()
-            updateAlbumDate(albumScroll?.scrollY ?: 0)
+            updateAlbumDate(albumRecycler?.computeVerticalScrollOffset() ?: 0)
+            pumpAlbumThumbnailQueue()
+            albumRecycler?.postDelayed({
+                if (mode == Mode.ALBUM && albumTargetUri != null) positionAlbumTarget()
+            }, 180L)
             return
         }
         subtitle.text = "按时间倒序加载"
-        val view = LayoutInflater.from(this).inflate(R.layout.view_album, content, false)
+        val view = LayoutInflater.from(this).inflate(R.layout.view_album_recycler, content, false)
         albumView = view
-        val grid = view.findViewById<GridLayout>(R.id.album_grid)
-        albumGrid = grid
+        albumGrid = null
+        val recycler = view.findViewById<RecyclerView>(R.id.album_recycler)
+        albumRecycler = recycler
+        recycler.layoutManager = GridLayoutManager(this, 4)
+        albumAdapter = AlbumAdapter().also { recycler.adapter = it }
         albumLoading = headerLoading
         view.findViewById<TextView>(R.id.current_album_name).text = selectedAlbumName
         view.findViewById<View>(R.id.album_selector_bar).setOnClickListener { openAlbumPicker() }
@@ -1490,30 +1723,44 @@ class MainActivity : Activity() {
         albumWindowOldestDate = Long.MIN_VALUE
         albumWindowNewestDate = Long.MIN_VALUE
         albumItems.clear()
+        albumThumbnailQueue.clear()
         albumSession++
         val session = albumSession
-        val scroll = view.findViewById<ScrollView>(R.id.album_scroll)
-        albumScroll = scroll
-        // 相册到达边界时不显示系统 overscroll 回弹，避免松手后内容看起来回滚。
-        scroll.overScrollMode = View.OVER_SCROLL_NEVER
+        albumScroll = null
         albumTargetUri = photos.getOrNull(currentIndex)?.uri?.toString()
-        // 只记录手势状态，不拦截 ScrollView 事件；分页在松手后触发，避免改变内容高度干扰拖动。
-        scroll.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> albumUserTouching = true
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    albumUserTouching = false
-                    scroll.postDelayed({ maybeLoadAlbumEdge(session) }, 80L)
+        recycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                updateAlbumDate(rv.computeVerticalScrollOffset())
+                // 滑动过程中提前预取，避免 fling 到未加载区域时先触底停住。
+                maybeLoadAlbumEdge(session)
+            }
+
+            override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                albumUserTouching = newState != RecyclerView.SCROLL_STATE_IDLE
+                if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                    rv.post { maybeLoadAlbumEdge(session) }
                 }
             }
-            false
-        }
+        })
+        /*
+         * RecyclerView 只绑定屏幕附近的 ViewHolder，避免 ScrollView/GridLayout
+         * 在分页时一次性 inflate 整页卡片。
+         */
+        recycler.setHasFixedSize(true)
+        recycler.itemAnimator = null
+        recycler.setPadding(0, 0, 0, (72 * resources.displayMetrics.density).toInt())
+        recycler.clipToPadding = false
+        /* initial page is loaded below */
+        /*
         scroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
             updateAlbumDate(scrollY)
             maybeLoadAlbumEdge(session)
         }
+        */
         content.addView(view)
-        loadAlbumPage(session)
+        if (!loadAlbumTargetWindow(session, currentAlbumUri)) {
+            loadAlbumPage(session)
+        }
     }
 
     private fun renderSimilarityAlbum() {
@@ -1578,8 +1825,8 @@ class MainActivity : Activity() {
                 val cell = LayoutInflater.from(this).inflate(R.layout.item_album, groupGrid, false)
                 val card = cell.findViewById<MaterialCardView>(R.id.album_item_card)
                 val image = cell.findViewById<ImageView>(R.id.album_item_image)
-                card.strokeWidth = if (similar.item.uri == photos.getOrNull(currentIndex)?.uri) 5 else 1
-                card.strokeColor = if (similar.item.uri == photos.getOrNull(currentIndex)?.uri) getColor(R.color.qcleaner_accent) else Color.WHITE
+                card.strokeWidth = if (similar.item.uri == photos.getOrNull(currentIndex)?.uri) 5 else 0
+                card.strokeColor = if (similar.item.uri == photos.getOrNull(currentIndex)?.uri) getColor(R.color.qcleaner_accent) else Color.TRANSPARENT
                 loadThumbnailAsync(image, similar.item, cellSize, cellSize)
                 card.setOnClickListener {
                     session.groupIndex = groupIndex
@@ -1615,13 +1862,70 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun loadAlbumTargetWindow(session: Int, targetUri: String?): Boolean {
+        val recycler = albumRecycler ?: return false
+        if (targetUri == null) return false
+        val targetIndex = photos.indexOfFirst { it.uri.toString() == targetUri }
+        if (targetIndex < 0) return false
+        val start = (targetIndex - albumPageSize).coerceAtLeast(0)
+        val end = minOf(photos.size, start + albumPageSize * 3)
+        val page = photos.subList(start, end)
+        if (page.isEmpty()) return false
+
+        albumDateWindowMode = true
+        albumHasMore = false
+        albumOffset = 0
+        albumWindowCanLoadNewer = start > 0
+        albumWindowCanLoadOlder = end < photos.size
+        albumWindowOldestDate = page.minOfOrNull { it.dateTaken } ?: Long.MIN_VALUE
+        albumWindowNewestDate = page.maxOfOrNull { it.dateTaken } ?: Long.MIN_VALUE
+        albumItems.clear()
+        albumAdapter?.refresh()
+        appendAlbumPage(page)
+        recycler.post { if (albumTargetUri == targetUri) positionAlbumTarget() }
+        return true
+    }
+
     private fun maybeLoadAlbumEdge(session: Int) {
+        albumRecycler?.let { recycler ->
+            val itemCount = albumAdapter?.itemCount ?: 0
+            val offset = recycler.computeVerticalScrollOffset()
+            val extent = recycler.computeVerticalScrollExtent()
+            val range = recycler.computeVerticalScrollRange()
+            if (albumDateWindowMode) {
+                val prefetchDistance = (extent * 2).coerceAtLeast(1)
+                val nearTop = offset <= prefetchDistance
+                val nearBottom = offset + extent >= range - prefetchDistance
+                if (nearTop && albumWindowCanLoadNewer && !albumWindowLoading) {
+                    loadAlbumAdjacent(session, older = false)
+                } else if (nearBottom && albumWindowCanLoadOlder && !albumWindowLoading) {
+                    loadAlbumAdjacent(session, older = true)
+                }
+                return
+            }
+            if (itemCount == 0 || range <= extent * 2) {
+                if (!albumDateWindowMode && !albumLoadingNow && !albumPageAppending && albumHasMore) {
+                    loadAlbumPage(session)
+                }
+                return
+            }
+            if (!albumDateWindowMode && offset + extent >= range - extent * 2 &&
+                !albumLoadingNow && !albumPageAppending && albumHasMore
+            ) {
+                loadAlbumPage(session)
+            }
+            return
+        }
         val scroll = albumScroll ?: return
         val grid = albumGrid ?: return
-        if (albumUserTouching) return
-        // 首屏内容尚未超过可视区域时，不要因为 ScrollView 初始布局反复触发分页。
-        // 等用户真正滑动到边界后再加载下一页，避免出现持续向下刷新的循环。
-        if (grid.height <= scroll.height) return
+        // 首屏内容尚未超过可视区域时，必须继续补页，否则 24 张照片
+        // 可能刚好铺满屏幕，ScrollView 会被判定为不可滚动。
+        if (grid.height <= scroll.height) {
+            if (!albumDateWindowMode && !albumLoadingNow && !albumPageAppending && albumHasMore) {
+                loadAlbumPage(session)
+            }
+            return
+        }
         val scrollY = scroll.scrollY
         if (albumDateWindowMode) {
             val atTop = scrollY <= 0
@@ -1631,7 +1935,7 @@ class MainActivity : Activity() {
             } else if (atBottom && albumWindowCanLoadOlder && !albumWindowLoading) {
                 loadAlbumAdjacent(session, older = true)
             }
-        } else if (scrollY + scroll.height >= grid.height - scroll.height && !albumLoadingNow && albumHasMore) {
+        } else if (scrollY + scroll.height >= grid.height - (scroll.height * 2) && !albumLoadingNow && !albumPageAppending && albumHasMore) {
             loadAlbumPage(session)
         }
     }
@@ -1641,25 +1945,31 @@ class MainActivity : Activity() {
         albumLoadingNow = true
         albumLoading?.visibility = View.VISIBLE
         val offset = albumOffset
+        // 每次分页都从当前年月筛选结果取源，避免复用旧的 photos 列表。
+        val source = filteredCleanPhotos()
+        photos = source
+        val loadedUris = albumItems.map { it.uri }.toSet()
         Thread {
-            // photos 已经包含当前相册、月份/年份筛选和垃圾箱过滤结果，
-            // 直接从这里分页，避免再次按 MediaStore 原始 DATE_TAKEN 查询。
-            val rawPage = photos.drop(offset).take(albumPageSize)
+            // source 已经包含当前相册、年月筛选和清理页范围，
+            // 直接按游标分页，确保全部照片模式可以连续加载到更早月份。
+            val rawPage = source.drop(offset).take(albumPageSize)
             val pending = trashStore.load()
-            val page = rawPage.filterNot { it.uri.toString() in pending }
+            val page = rawPage
+                .filterNot { it.uri.toString() in pending }
+                .filterNot { item -> item.uri in loadedUris }
             runOnUiThread {
                 if (session != albumSession || mode != Mode.ALBUM) return@runOnUiThread
                 albumLoadingNow = false
                 albumLoading?.visibility = View.GONE
                 albumOffset += rawPage.size
-                albumHasMore = rawPage.size == albumPageSize
+                albumHasMore = albumOffset < source.size
                 if (page.isEmpty() && offset == 0) {
                     addEmpty("暂无照片", "系统图库中没有可显示的照片")
                 } else {
                     appendAlbumPage(page)
                     // 当前照片不在首屏时由 MediaStore 按日期直接查询附近页，禁止递归加载整本相册。
                     val target = albumTargetUri?.let { uri -> allAlbumPhotos.firstOrNull { it.uri.toString() == uri } }
-                    if (target != null && albumHasMore && target.dateTaken >= 946684800000L) {
+                    if (albumRecycler == null && target != null && albumHasMore && target.dateTaken >= 946684800000L) {
                         jumpAlbumToDate(target.dateTaken)
                     }
                 }
@@ -1679,9 +1989,10 @@ class MainActivity : Activity() {
         val oldScrollY = albumScroll?.scrollY ?: 0
         // 日期可能来自文件修改/加入媒体库时间，不能再用原始 DATE_TAKEN 查询邻页。
         // 当前相册已经载入完整列表，按列表索引追加即可保证顺序和连续性。
-        val loadedIndexes = photos.indices.filter { index ->
-            albumItems.any { it.uri == photos[index].uri }
-        }
+        // 之前这里是 photos.indices × albumItems.any 的嵌套查找，
+        // 相册越大，滑动到边界时主线程越容易卡顿。
+        val loadedUris = albumItems.asSequence().map { it.uri }.toHashSet()
+        val loadedIndexes = photos.indices.filter { photos[it].uri in loadedUris }
         val start: Int
         val end: Int
         if (loadedIndexes.isEmpty()) {
@@ -1712,58 +2023,95 @@ class MainActivity : Activity() {
     }
 
     private fun appendAlbumPage(page: List<MediaItem>) {
+        if (albumRecycler != null) {
+            if (page.isEmpty()) return
+            albumPageAppending = true
+            albumAdapter?.append(page)
+            albumPageAppending = false
+            updateAlbumDate(albumRecycler?.computeVerticalScrollOffset() ?: 0)
+            albumRecycler?.post {
+                maybeLoadAlbumEdge(albumSession)
+                positionAlbumTarget()
+            }
+            return
+        }
         val grid = albumGrid ?: return
-        val scroll = albumScroll
-        val oldScrollY = scroll?.scrollY ?: 0
-        val oldMaxScroll = ((grid.height - (scroll?.height ?: 0)).coerceAtLeast(0))
-        val wasAtBottom = oldMaxScroll > 0 && oldScrollY >= oldMaxScroll - 8
+        if (page.isEmpty()) return
+        albumPageAppending = true
         albumItems.addAll(page)
         val cellSize = resources.displayMetrics.widthPixels / 4
-        val currentUri = photos.getOrNull(currentIndex)?.uri
-        page.forEach { item ->
-            val absoluteIndex = grid.childCount
-            val cell = LayoutInflater.from(this).inflate(R.layout.item_album, grid, false)
-            val card = cell.findViewById<MaterialCardView>(R.id.album_item_card)
-            val albumImage = cell.findViewById<ImageView>(R.id.album_item_image)
-            loadThumbnailAsync(albumImage, item, cellSize, cellSize)
-            card.strokeWidth = if (item.uri == currentUri) 5 else 0
-            card.strokeColor = if (item.uri == currentUri) getColor(R.color.qcleaner_accent) else 0x00000000
-            bindAlbumSelectionCell(item, cell, card) { navigateTo(item) }
-            val params = GridLayout.LayoutParams(
-                GridLayout.spec(absoluteIndex / 4),
-                GridLayout.spec(absoluteIndex % 4, 1, 1f)
-            ).apply {
-                width = 0
-                height = cellSize
+        val currentUri = albumHighlightUri?.let { android.net.Uri.parse(it) }
+            ?: photos.getOrNull(currentIndex)?.uri
+        fun addChunk(start: Int) {
+            if (mode != Mode.ALBUM || albumGrid !== grid) {
+                albumPageAppending = false
+                return
             }
-            grid.addView(cell, params)
-            if (item.uri.toString() == albumTargetUri) {
-                albumTargetUri = null
-                grid.post { albumScroll?.scrollTo(0, cell.top) }
+            val end = minOf(start + 4, page.size)
+            for (offset in start until end) {
+                val item = page[offset]
+                val absoluteIndex = grid.childCount
+                val cell = LayoutInflater.from(this).inflate(R.layout.item_album, grid, false)
+                val card = cell.findViewById<MaterialCardView>(R.id.album_item_card)
+                val albumImage = cell.findViewById<ImageView>(R.id.album_item_image)
+                card.tag = item.uri.toString()
+                loadThumbnailAsync(albumImage, item, cellSize, cellSize, defer = true)
+                card.strokeWidth = if (item.uri == currentUri) 5 else 0
+                card.strokeColor = if (item.uri == currentUri) getColor(R.color.qcleaner_accent) else 0x00000000
+                bindAlbumSelectionCell(item, cell, card) { navigateTo(item) }
+                val params = GridLayout.LayoutParams(
+                    GridLayout.spec(absoluteIndex / 4),
+                    GridLayout.spec(absoluteIndex % 4, 1, 1f)
+                ).apply {
+                    width = 0
+                    height = cellSize
+                }
+                grid.addView(cell, params)
+                if (item.uri.toString() == albumTargetUri) {
+                    albumTargetUri = null
+                    grid.post { scrollAlbumChildIntoView(cell) }
+                }
+            }
+            if (end < page.size) {
+                // 分帧插入，避免一次性布局整页阻塞 ScrollView 的触摸和 fling。
+                grid.post { addChunk(end) }
+            } else {
+                albumPageAppending = false
+                updateAlbumSelectionUi()
+                updateAlbumDate(albumScroll?.scrollY ?: 0)
+                // 分帧追加期间分页锁会屏蔽滚动边界检查；首屏追加完成后
+                // 主动再检查一次，避免内容刚好不足一屏而停在不可滚动状态。
+                grid.post {
+                    maybeLoadAlbumEdge(albumSession)
+                    positionAlbumTarget()
+                }
             }
         }
-        updateAlbumSelectionUi()
-        updateAlbumDate(albumScroll?.scrollY ?: 0)
-        grid.post {
-            val currentScroll = albumScroll ?: return@post
-            val newMaxScroll = (grid.height - currentScroll.height).coerceAtLeast(0)
-            if (wasAtBottom) {
-                currentScroll.scrollTo(0, newMaxScroll)
-            } else if (oldScrollY > 0) {
-                currentScroll.scrollTo(0, oldScrollY.coerceAtMost(newMaxScroll))
-            }
-        }
+        addChunk(0)
     }
 
     private fun prependAlbumPage(page: List<MediaItem>, oldScrollY: Int) {
+        if (albumRecycler != null) {
+            val oldFirst = (albumRecycler?.layoutManager as? GridLayoutManager)
+                ?.findFirstVisibleItemPosition()?.coerceAtLeast(0) ?: 0
+            albumAdapter?.prepend(page)
+            albumRecycler?.post {
+                (albumRecycler?.layoutManager as? GridLayoutManager)
+                    ?.scrollToPositionWithOffset(oldFirst + page.size, 0)
+                updateAlbumDate(albumRecycler?.computeVerticalScrollOffset() ?: 0)
+            }
+            return
+        }
         val grid = albumGrid ?: return
         val cellSize = resources.displayMetrics.widthPixels / 4
-        val currentUri = photos.getOrNull(currentIndex)?.uri
+        val currentUri = albumHighlightUri?.let { android.net.Uri.parse(it) }
+            ?: photos.getOrNull(currentIndex)?.uri
         page.asReversed().forEach { item ->
             val cell = LayoutInflater.from(this).inflate(R.layout.item_album, grid, false)
             val card = cell.findViewById<MaterialCardView>(R.id.album_item_card)
             val albumImage = cell.findViewById<ImageView>(R.id.album_item_image)
-            loadThumbnailAsync(albumImage, item, cellSize, cellSize)
+            card.tag = item.uri.toString()
+            loadThumbnailAsync(albumImage, item, cellSize, cellSize, defer = true)
             card.strokeWidth = if (item.uri == currentUri) 5 else 0
             card.strokeColor = if (item.uri == currentUri) getColor(R.color.qcleaner_accent) else 0x00000000
             bindAlbumSelectionCell(item, cell, card) { navigateTo(item) }
@@ -1785,6 +2133,18 @@ class MainActivity : Activity() {
             albumScroll?.scrollTo(0, oldScrollY + addedRows * cellSize)
             updateAlbumDate(albumScroll?.scrollY ?: 0)
         }
+    }
+
+    private fun requestAlbumParentDisallowIntercept(view: View, disallow: Boolean) {
+        var parent = view.parent
+        while (parent != null) {
+            if (parent is RecyclerView) {
+                parent.requestDisallowInterceptTouchEvent(disallow)
+                return
+            }
+            parent = parent.parent
+        }
+        view.parent?.requestDisallowInterceptTouchEvent(disallow)
     }
 
     private fun bindAlbumSelectionCell(item: MediaItem, cell: View, card: MaterialCardView, open: () -> Unit) {
@@ -1816,7 +2176,7 @@ class MainActivity : Activity() {
                     albumSelectionGestureAxis = 0
                     albumSelectionDownRawX = event.rawX
                     albumSelectionDownRawY = event.rawY
-                    card.parent?.requestDisallowInterceptTouchEvent(false)
+                    requestAlbumParentDisallowIntercept(cell, false)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -1827,13 +2187,17 @@ class MainActivity : Activity() {
                             if (deltaX > deltaY) {
                                 albumSelectionGestureAxis = 1
                                 albumSelectionDragging = true
-                                card.parent?.requestDisallowInterceptTouchEvent(true)
+                                requestAlbumParentDisallowIntercept(cell, true)
+                                // 方向锁定前 RecyclerView 可能已经响应了一个 MOVE，
+                                // 立即停止这段微小滚动，保证“横向起手后竖向拖动”
+                                // 全程只改变选区，不会继续滚动列表。
+                                albumRecycler?.stopScroll()
                             } else {
                                 albumSelectionGestureAxis = -1
                                 albumSelectionDragging = false
                                 albumSelectionDragValue = null
                                 albumSelectionDragStartIndex = null
-                                card.parent?.requestDisallowInterceptTouchEvent(false)
+                                requestAlbumParentDisallowIntercept(cell, false)
                                 return@setOnTouchListener false
                             }
                         }
@@ -1854,16 +2218,21 @@ class MainActivity : Activity() {
                     albumSelectionDragStartIndex = null
                     albumSelectionDragOriginal = emptySet()
                     albumSelectionGestureAxis = 0
-                    card.parent?.requestDisallowInterceptTouchEvent(false)
+                    requestAlbumParentDisallowIntercept(cell, false)
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
+                    if (albumSelectionGestureAxis == 1) {
+                        selectedAlbumUris.clear()
+                        selectedAlbumUris.addAll(albumSelectionDragOriginal)
+                        updateAlbumSelectionUi()
+                    }
                     albumSelectionDragging = false
                     albumSelectionDragValue = null
                     albumSelectionDragStartIndex = null
                     albumSelectionDragOriginal = emptySet()
                     albumSelectionGestureAxis = 0
-                    card.parent?.requestDisallowInterceptTouchEvent(false)
+                    requestAlbumParentDisallowIntercept(cell, false)
                     true
                 }
                 else -> true
@@ -1892,6 +2261,33 @@ class MainActivity : Activity() {
         findViewById<MaterialButton>(R.id.hint_button).visibility = if (active || similarityMode) View.GONE else View.VISIBLE
         if (active) subtitle.text = "已选择${selectedAlbumUris.size}项"
         else if (mode == Mode.ALBUM) updateAlbumDate(albumScroll?.scrollY ?: 0)
+        if (albumRecycler != null) {
+            // 多选拖动期间 RecyclerView 可能正在布局/滚动，不能调用
+            // notifyDataSetChanged，否则会触发
+            // "Cannot call this method while RecyclerView is computing a layout or scrolling"。
+            // 直接更新当前可见 ViewHolder，既即时又不会打断手势。
+            val recycler = albumRecycler ?: return
+            for (childIndex in 0 until recycler.childCount) {
+                val cell = recycler.getChildAt(childIndex)
+                val position = recycler.getChildAdapterPosition(cell)
+                val item = albumItems.getOrNull(position) ?: continue
+                val check = cell.findViewById<android.widget.CheckBox>(R.id.album_item_check)
+                val card = cell.findViewById<MaterialCardView>(R.id.album_item_card)
+                val checked = item.uri.toString() in selectedAlbumUris
+                check.visibility = if (active) View.VISIBLE else View.GONE
+                check.isChecked = checked
+                if (active && checked) {
+                    card.strokeWidth = (3 * resources.displayMetrics.density).toInt()
+                    card.strokeColor = Color.rgb(70, 145, 255)
+                } else {
+                    val current = !active && item.uri.toString() ==
+                        (albumHighlightUri ?: photos.getOrNull(currentIndex)?.uri?.toString())
+                    card.strokeWidth = if (current) 5 else 0
+                    card.strokeColor = if (current) getColor(R.color.qcleaner_accent) else Color.TRANSPARENT
+                }
+            }
+            return
+        }
         val grid = albumGrid ?: return
         for (index in 0 until grid.childCount) {
             val cell = grid.getChildAt(index)
@@ -1905,7 +2301,8 @@ class MainActivity : Activity() {
                 card.strokeColor = Color.rgb(70, 145, 255)
             } else {
                 // 多选模式不显示清理页当前照片的单张红色高亮。
-                val current = !active && item.uri == photos.getOrNull(currentIndex)?.uri
+                val current = !active && cell.findViewById<MaterialCardView>(R.id.album_item_card).tag ==
+                    (albumHighlightUri ?: photos.getOrNull(currentIndex)?.uri?.toString())
                 card.strokeWidth = if (current) 5 else 0
                 card.strokeColor = if (current) getColor(R.color.qcleaner_accent) else Color.TRANSPARENT
             }
@@ -1915,6 +2312,35 @@ class MainActivity : Activity() {
     private fun updateAlbumSelectionCells() = updateAlbumSelectionUi()
 
     private fun selectAlbumCellAt(rawX: Float, rawY: Float, startItem: MediaItem) {
+        albumRecycler?.let { recycler ->
+            if (albumSelectionDragValue == null) {
+                albumSelectionDragValue = startItem.uri.toString() !in selectedAlbumUris
+            }
+            selectedAlbumUris.clear()
+            selectedAlbumUris.addAll(albumSelectionDragOriginal)
+            // findChildViewUnder 使用 RecyclerView 内部坐标，不能直接传 rawX/rawY。
+            // 之前这里混用屏幕坐标会造成跨行拖拽漏选、命中错误的照片。
+            val location = IntArray(2)
+            recycler.getLocationOnScreen(location)
+            val localX = (rawX - location[0]).coerceIn(0f, (recycler.width - 1).coerceAtLeast(0).toFloat())
+            val localY = (rawY - location[1]).coerceIn(0f, (recycler.height - 1).coerceAtLeast(0).toFloat())
+            val child = recycler.findChildViewUnder(localX, localY)
+                ?: recycler.findClosestChildForAlbumSelection(localY)
+                ?: return
+            val targetIndex = recycler.getChildAdapterPosition(child)
+            if (targetIndex == RecyclerView.NO_POSITION) return
+            val startIndex = albumSelectionDragStartIndex ?: return
+            val minIndex = minOf(startIndex, targetIndex)
+            val maxIndex = maxOf(startIndex, targetIndex)
+            for (index in minIndex..maxIndex) {
+                albumItems.getOrNull(index)?.let { item ->
+                    if (albumSelectionDragValue == true) selectedAlbumUris.add(item.uri.toString())
+                    else selectedAlbumUris.remove(item.uri.toString())
+                }
+            }
+            updateAlbumSelectionUi()
+            return
+        }
         val grid = albumGrid ?: return
         if (albumSelectionDragValue == null) {
             albumSelectionDragValue = startItem.uri.toString() !in selectedAlbumUris
@@ -1947,6 +2373,27 @@ class MainActivity : Activity() {
         updateAlbumSelectionUi()
     }
 
+    private fun RecyclerView.findClosestChildForAlbumSelection(localY: Float): View? {
+        if (childCount == 0) return null
+        var closest: View? = null
+        var distance = Float.MAX_VALUE
+        for (index in 0 until childCount) {
+            val child = getChildAt(index)
+            val top = child.top.toFloat()
+            val bottom = child.bottom.toFloat()
+            val candidateDistance = when {
+                localY < top -> top - localY
+                localY > bottom -> localY - bottom
+                else -> 0f
+            }
+            if (candidateDistance < distance) {
+                distance = candidateDistance
+                closest = child
+            }
+        }
+        return closest
+    }
+
     private fun enterAlbumSelectionMode() {
         albumSelectionMode = true
         albumSelectionDragging = false
@@ -1960,6 +2407,7 @@ class MainActivity : Activity() {
         content.setPadding(0, 0, 0, 0)
         val selectorBar = albumView?.findViewById<View>(R.id.album_selector_bar)
         selectorBar?.visibility = View.VISIBLE
+        albumRecycler?.setPadding(0, 0, 0, 0)
         albumScroll?.setPadding(0, 0, 0, 0)
         updateAlbumSelectionUi()
         bottomNavigation.post {
@@ -2006,6 +2454,7 @@ class MainActivity : Activity() {
         bottomNavigation.visibility = View.VISIBLE
         updateAlbumSelectionLayout()
         selectorBar?.visibility = View.VISIBLE
+        albumRecycler?.setPadding(0, 0, 0, (72 * resources.displayMetrics.density).toInt())
         albumScroll?.setPadding(0, 0, 0, (72 * resources.displayMetrics.density).toInt())
         updateAlbumSelectionUi()
         bottomNavigation.post {
@@ -2039,6 +2488,7 @@ class MainActivity : Activity() {
         // 普通相册和多选相册使用完全相同的网格宽度与单元格尺寸。
         content.setPadding(0, 0, 0, 0)
         view?.findViewById<View>(R.id.album_selector_bar)?.visibility = if (active) View.GONE else View.VISIBLE
+        albumRecycler?.setPadding(0, 0, 0, if (active) 0 else (72 * resources.displayMetrics.density).toInt())
         albumScroll?.setPadding(0, 0, 0, if (active) 0 else (72 * resources.displayMetrics.density).toInt())
     }
 
@@ -2077,7 +2527,10 @@ class MainActivity : Activity() {
                 renderAlbum()
                 showToast("已加入垃圾箱 ${selected.size} 张")
             }
-            .show()
+            .create().also { dialog ->
+                dialog.show()
+                tintMaterialDialogButtons(dialog)
+            }
     }
 
     private fun showMoveAlbumPicker(selectedOverride: List<MediaItem>? = null) {
@@ -2197,24 +2650,110 @@ class MainActivity : Activity() {
     }
 
     private fun syncAlbumCurrentPhoto() {
+        if (albumRecycler != null) {
+            albumAdapter?.refresh()
+            positionAlbumTarget()
+            return
+        }
         val grid = albumGrid ?: return
-        val currentUri = photos.getOrNull(currentIndex)?.uri
+        val currentUri = albumHighlightUri ?: photos.getOrNull(currentIndex)?.uri?.toString()
         var currentChild: View? = null
         for (index in 0 until grid.childCount) {
             val card = grid.getChildAt(index).findViewById<MaterialCardView>(R.id.album_item_card)
-            val item = albumItems.getOrNull(index)
-            val selected = item?.uri == currentUri
+            val selected = card.tag == currentUri
             card.strokeWidth = if (selected) 5 else 0
             card.strokeColor = if (selected) getColor(R.color.qcleaner_accent) else 0x00000000
             if (selected) currentChild = grid.getChildAt(index)
         }
         currentChild?.let { child ->
-            albumScroll?.post { albumScroll?.scrollTo(0, child.top) }
+            positionAlbumTarget()
+        }
+    }
+
+    private fun positionAlbumTarget() {
+        albumRecycler?.let { recycler ->
+            // 高亮 URI 不等于滚动目标；滚动目标只消费一次。
+            val targetUri = albumTargetUri ?: return
+            val targetIndex = albumItems.indexOfFirst { it.uri.toString() == targetUri }
+            if (targetIndex < 0) {
+                // 当前照片尚未加载时才继续取下一页；不要因为“目标附近还要
+                // 再留一屏”而反复重新定位当前月份。
+                if (albumHasMore && !albumLoadingNow && !albumPageAppending && !albumDateWindowMode) {
+                    loadAlbumPage(albumSession)
+                }
+                return
+            }
+            val rowStart = targetIndex - (targetIndex % 4)
+            // 等 RecyclerView 完成首轮测量后再定位，并定位到目标所在行，
+            // 确保该行紧贴标题栏下方，而不是把单元格放在视口中间。
+            recycler.post {
+                if (albumRecycler === recycler && mode == Mode.ALBUM) {
+                    recycler.stopScroll()
+                    val layoutManager = recycler.layoutManager as? GridLayoutManager
+                    layoutManager?.scrollToPositionWithOffset(rowStart, recycler.paddingTop)
+                    // 再按实际 child.top 校正一次，避免首次布局或分页插入时
+                    // LayoutManager 的 pending scroll 被覆盖。
+                    recycler.post {
+                        val row = layoutManager?.findViewByPosition(rowStart)
+                        if (row != null) {
+                            recycler.scrollBy(0, row.top - recycler.paddingTop)
+                            // 只有实际找到并校正目标行后才消费定位目标，
+                            // 避免首次布局尚未完成时定位失败且不再重试。
+                            if (albumTargetUri == targetUri) albumTargetUri = null
+                        } else if (albumTargetUri == targetUri) {
+                            recycler.postDelayed({
+                                if (albumTargetUri == targetUri) positionAlbumTarget()
+                            }, 32L)
+                        }
+                    }
+                    updateAlbumDate(recycler.computeVerticalScrollOffset())
+                }
+            }
+            return
+        }
+        val grid = albumGrid ?: return
+        val scroll = albumScroll ?: return
+        // albumHighlightUri 只用于绘制当前照片高亮，不能作为持续滚动目标。
+        // 只有显式设置的 albumTargetUri 才允许触发一次定位，否则每次分页
+        // 回调都会把用户重新拉回当前月份。
+        val targetUri = albumTargetUri ?: return
+        val targetIndex = (0 until grid.childCount).firstOrNull { index ->
+            grid.getChildAt(index)
+                .findViewById<MaterialCardView>(R.id.album_item_card)
+                .tag == targetUri
+        } ?: return
+        val cellSize = (resources.displayMetrics.widthPixels / 4).coerceAtLeast(1)
+        val rowsBelow = (scroll.height / cellSize) + 1
+        val requiredItems = targetIndex + rowsBelow * 4
+        if (requiredItems >= albumItems.size && albumHasMore &&
+            !albumLoadingNow && !albumPageAppending && !albumDateWindowMode
+        ) {
+            loadAlbumPage(albumSession)
+            return
+        }
+        scrollAlbumChildIntoView(grid.getChildAt(targetIndex))
+    }
+
+    private fun scrollAlbumChildIntoView(child: View) {
+        val scroll = albumScroll ?: return
+        scroll.post {
+            // 当前照片所在行尽量贴到标题栏下方第一行；如果已经接近
+            // 相册末尾，ScrollView 会自动按最大 scrollY 限制位置。
+            scroll.scrollTo(0, child.top.coerceAtLeast(0))
         }
     }
 
     private fun updateAlbumDate(scrollY: Int) {
         if (albumSelectionMode) return
+        albumRecycler?.let { recycler ->
+            val position = (recycler.layoutManager as? GridLayoutManager)?.findFirstVisibleItemPosition()
+                ?: RecyclerView.NO_POSITION
+            val dateTaken = albumItems.getOrNull(position)?.dateTaken ?: return
+            subtitle.text = if (dateTaken > 0) {
+                SimpleDateFormat("yyyy年MM月dd日", Locale.getDefault()).format(Date(dateTaken))
+            } else "日期未知"
+            return
+        }
         val grid = albumGrid ?: return
         val visibleIndex = (0 until grid.childCount).firstOrNull { index ->
             grid.getChildAt(index).bottom > scrollY
@@ -2228,15 +2767,39 @@ class MainActivity : Activity() {
     }
 
 
-    private fun loadThumbnailAsync(imageView: ImageView, item: MediaItem, width: Int, height: Int) {
+    private fun loadThumbnailAsync(
+        imageView: ImageView,
+        item: MediaItem,
+        width: Int,
+        height: Int,
+        defer: Boolean = false,
+        onFinished: (() -> Unit)? = null
+    ) {
         val targetWidth = width.coerceAtLeast(1)
         val targetHeight = height.coerceAtLeast(1)
         // 同一张照片可能同时用于相册封面、网格缩略图和垃圾箱列表，
         // 必须把目标尺寸放入缓存键，避免先加载的 48x48 封面被放大复用。
         val key = "${item.uri}|${targetWidth}x${targetHeight}"
         imageView.tag = key
+        // 先显示稳定的占位内容，避免新分页加入时出现空白或上一张图片残留。
+        imageView.animate().cancel()
+        imageView.alpha = 1f
+        imageView.scaleType = ImageView.ScaleType.CENTER_INSIDE
+        imageView.background = null
+        imageView.setImageResource(R.drawable.ic_photo)
         thumbnailCache.get(key)?.let {
+            imageView.scaleType = ImageView.ScaleType.CENTER_CROP
+            imageView.background = null
             imageView.setImageBitmap(it)
+            imageView.tag = "loaded:$key"
+            onFinished?.invoke()
+            return
+        }
+        if (defer) {
+            // 只排队，不在分页插入期间启动解码任务。
+            albumThumbnailQueue.removeIf { it.imageView === imageView }
+            albumThumbnailQueue.addLast(ThumbnailRequest(imageView, item, targetWidth, targetHeight))
+            pumpAlbumThumbnailQueue()
             return
         }
         thumbnailExecutor.execute {
@@ -2256,8 +2819,61 @@ class MainActivity : Activity() {
             if (bitmap != null) {
                 thumbnailCache.put(key, bitmap)
                 runOnUiThread {
-                    if (imageView.tag == key) imageView.setImageBitmap(bitmap)
+                    if (imageView.tag == key) {
+                        // 不先把占位图淡出，直接替换为缩略图再淡入，避免出现
+                        // “占位图闪一下后立刻消失”的视觉跳变。
+                        imageView.scaleType = ImageView.ScaleType.CENTER_CROP
+                        imageView.background = null
+                        imageView.setImageBitmap(bitmap)
+                        imageView.tag = "loaded:$key"
+                        imageView.alpha = 0f
+                        imageView.animate().alpha(1f).setDuration(140L).start()
+                    }
+                    onFinished?.invoke()
                 }
+            } else {
+                runOnUiThread { onFinished?.invoke() }
+            }
+        }
+    }
+
+    private fun pumpAlbumThumbnailQueue() {
+        if (mode != Mode.ALBUM || albumThumbnailPumpPosted || albumThumbnailQueue.isEmpty()) return
+        if (albumThumbnailInFlight >= 3) return
+        albumThumbnailPumpPosted = true
+        (albumScroll ?: root).postDelayed({
+            albumThumbnailPumpPosted = false
+            if (mode != Mode.ALBUM) return@postDelayed
+            while (albumThumbnailInFlight < 3 && albumThumbnailQueue.isNotEmpty()) {
+                val request = albumThumbnailQueue.pollFirst() ?: break
+                if (request.imageView.tag != "${request.item.uri}|${request.width}x${request.height}") {
+                    continue
+                }
+                albumThumbnailInFlight++
+                loadThumbnailAsync(
+                    request.imageView,
+                    request.item,
+                    request.width,
+                    request.height,
+                    onFinished = {
+                        albumThumbnailInFlight = (albumThumbnailInFlight - 1).coerceAtLeast(0)
+                        pumpAlbumThumbnailQueue()
+                    }
+                )
+            }
+            if (albumThumbnailInFlight < 3) pumpAlbumThumbnailQueue()
+        }, 1L)
+    }
+
+    private fun resumeAlbumThumbnailQueue() {
+        val grid = albumGrid ?: return
+        val size = resources.displayMetrics.widthPixels / 4
+        for (index in 0 until minOf(grid.childCount, albumItems.size)) {
+            val item = albumItems[index]
+            val image = grid.getChildAt(index).findViewById<ImageView>(R.id.album_item_image)
+            val key = "${item.uri}|${size}x${size}"
+            if (image.tag != "loaded:$key" || image.drawable == null) {
+                loadThumbnailAsync(image, item, size, size, defer = true)
             }
         }
     }
@@ -2315,6 +2931,7 @@ class MainActivity : Activity() {
             .filterNot { it.uri.toString() in trashStore.load() }
         photos = filteredCleanPhotos()
         currentIndex = photos.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0)
+        albumHighlightUri = item.uri.toString()
         completionLastPhoto = null
         switchTab(Mode.CLEAN) {
             mode = Mode.CLEAN
@@ -2356,25 +2973,105 @@ class MainActivity : Activity() {
         val dialog = BottomSheetDialog(this)
         val view = LayoutInflater.from(this).inflate(R.layout.dialog_photo_info, null)
         val infoText = view.findViewById<TextView>(R.id.info_text)
-        val date = if (item.dateTaken > 0) {
-            SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(item.dateTaken))
-        } else "未知"
         val basicInfo = buildString {
             append("文件名：${item.name}\n")
             append("大小：${formatBytes(item.sizeBytes)}\n")
             append("分辨率：${if (item.width > 0 && item.height > 0) "${item.width} × ${item.height}" else "未知"}\n")
-            append("时间：$date\n")
+            append(formatPhotoTimes(item, null))
             append("\n正在读取 EXIF 信息…")
         }
         infoText.text = basicInfo
         dialog.setContentView(view)
         dialog.show()
         thumbnailExecutor.execute {
+            val exifOriginalDate = readExifOriginalDate(item)
             val exifInfo = readExifDetails(item)
             runOnUiThread {
-                if (dialog.isShowing) infoText.text = basicInfo.removeSuffix("\n正在读取 EXIF 信息…") + "\n\n" + exifInfo
+                if (dialog.isShowing) {
+                    val updated = buildString {
+                        append("文件名：${item.name}\n")
+                        append("大小：${formatBytes(item.sizeBytes)}\n")
+                        append("分辨率：${if (item.width > 0 && item.height > 0) "${item.width} × ${item.height}" else "未知"}\n")
+                        append(formatPhotoTimes(item, exifOriginalDate))
+                    }
+                    infoText.text = updated + "\n\n" + exifInfo
+                }
             }
         }
+    }
+
+    private fun formatPhotoTimes(item: MediaItem, exifOriginalDate: Long?): String {
+        fun format(millis: Long?): String = millis?.takeIf { it > 0L }?.let {
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(it))
+        } ?: "未知"
+
+        val original = exifOriginalDate?.takeIf { it > 0L }
+            ?: item.mediaStoreDateTaken.takeIf { it >= 946684800000L }
+        return buildString {
+            append("拍摄时间：${format(original)}\n")
+            append("修改时间：${format(item.dateModified.takeIf { it > 0L }?.times(1000L))}\n")
+            append("入库时间：${format(item.dateAdded.takeIf { it > 0L }?.times(1000L))}")
+        }
+    }
+
+    private fun readExifOriginalDate(item: MediaItem): Long? = runCatching {
+        val originalUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.setRequireOriginal(item.uri)
+        } else item.uri
+        contentResolver.openInputStream(originalUri)?.use { input ->
+            val exif = ExifInterface(input)
+            val value = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                ?: exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED)
+            value?.let {
+                SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).parse(it)?.time
+            }
+        }
+    }.getOrNull()
+
+    private fun scheduleExifDateEnrichment() {
+        if (similarityMode || allAlbumPhotos.isEmpty() || !exifOrderingRunning.compareAndSet(false, true)) return
+        val source = allAlbumPhotos
+        val albumIdAtStart = selectedAlbumId
+        val currentUri = photos.getOrNull(currentIndex)?.uri?.toString()
+        val candidates = source.filter {
+            it.mediaStoreDateTaken < 946684800000L && !it.exifDateResolved
+        }
+        if (candidates.isEmpty()) {
+            exifOrderingRunning.set(false)
+            return
+        }
+        Thread {
+            val replacements = HashMap<String, MediaItem>()
+            candidates.forEach { item ->
+                val cachedDate = hashCache.getExifDate(item)
+                if (cachedDate != null) {
+                    replacements[item.uri.toString()] = item.copy(
+                        dateTaken = cachedDate.takeIf { it > 0L } ?: item.dateTaken,
+                        exifDateResolved = true
+                    )
+                    return@forEach
+                }
+                val originalDate = readExifOriginalDate(item)
+                hashCache.putExifDate(item, originalDate)
+                replacements[item.uri.toString()] = item.copy(
+                    dateTaken = originalDate ?: item.dateTaken,
+                    exifDateResolved = true
+                )
+            }
+            runOnUiThread {
+                exifOrderingRunning.set(false)
+                if (isFinishing || similarityMode || selectedAlbumId != albumIdAtStart) return@runOnUiThread
+                if (replacements.isEmpty()) return@runOnUiThread
+                allAlbumPhotos = allAlbumPhotos.map { replacements[it.uri.toString()] ?: it }
+                    .sortedWith(compareByDescending<MediaItem> { it.dateTaken }.thenByDescending { it.id })
+                photos = filteredCleanPhotos()
+                currentIndex = currentUri?.let { uri ->
+                    photos.indexOfFirst { it.uri.toString() == uri }.takeIf { it >= 0 }
+                } ?: currentIndex.coerceAtMost(photos.size)
+                invalidateAlbumCache()
+                renderCurrent()
+            }
+        }.start()
     }
 
     private fun readExifDetails(item: MediaItem): String = runCatching {
@@ -2591,6 +3288,12 @@ class MainActivity : Activity() {
         val clearCacheButton = view.findViewById<MaterialButton>(R.id.clear_cache_button)
         val rebuildCacheButton = view.findViewById<MaterialButton>(R.id.rebuild_cache_button)
         val cacheSwitch = view.findViewById<MaterialSwitch>(R.id.background_cache_switch)
+        val accent = getColor(R.color.qcleaner_accent)
+        cacheSwitch.thumbTintList = ColorStateList.valueOf(Color.WHITE)
+        cacheSwitch.trackTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(accent, 0xFF303238.toInt())
+        )
         cacheSwitch.isChecked = getPreferences(MODE_PRIVATE)
             .getBoolean("background_cache_enabled", false)
         cacheSwitch.setOnCheckedChangeListener { _, enabled ->
@@ -2624,7 +3327,10 @@ class MainActivity : Activity() {
                         }
                     }
                 }
-                .show()
+                .create().also { dialog ->
+                    dialog.show()
+                    tintMaterialDialogButtons(dialog)
+                }
         }
         rebuildCacheButton.setOnClickListener {
             if (!getPreferences(MODE_PRIVATE).getBoolean("background_cache_enabled", false)) {
@@ -3084,6 +3790,13 @@ class MainActivity : Activity() {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
+    private fun tintMaterialDialogButtons(dialog: androidx.appcompat.app.AlertDialog) {
+        val accent = getColor(R.color.qcleaner_accent)
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.setTextColor(accent)
+        dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE)?.setTextColor(accent)
+        dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL)?.setTextColor(accent)
+    }
+
     private fun forceBlackSystemBars(window: android.view.Window) {
         WindowCompat.setDecorFitsSystemWindows(window, true)
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
@@ -3102,9 +3815,15 @@ class MainActivity : Activity() {
     }
 
     private fun formatBytes(bytes: Long): String = when {
+        bytes >= 1000L * 1024L * 1024L -> "%.2f GB".format(bytes / 1024f / 1024f / 1024f)
         bytes >= 1024 * 1024 -> "%.1f MB".format(bytes / 1024f / 1024f)
         bytes >= 1024 -> "%.0f KB".format(bytes / 1024f)
         else -> "$bytes B"
+    }
+
+    override fun onPause() {
+        saveBrowseState()
+        super.onPause()
     }
 
     override fun onDestroy() {

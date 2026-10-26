@@ -22,7 +22,7 @@
         android:textSize="14sp" />
     <com.google.android.material.button.MaterialButton
         android:id="@+id/restore"
-        style="@style/Widget.Material3.Button.TextButton"
+        style="@style/QCleanerDialogButton"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="恢复" />

@@ -17,12 +17,14 @@
             android:layout_height="wrap_content"
             android:text="启用后台构建缓存"
             android:textColor="@android:color/white"
-            android:textSize="16sp" />
+            android:textSize="16sp"
+            app:thumbTint="@color/cache_switch_thumb_tint"
+            app:trackTint="@color/cache_switch_track_tint" />
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="在非相似检测计算时，自动生成照片缩略图哈希缓存"
+            android:text="自动生成照片缩略图哈希缓存"
             android:textColor="#AEB0B9"
             android:textSize="13sp" />
         <TextView
@@ -43,14 +45,14 @@
             android:textSize="16sp" />
         <com.google.android.material.button.MaterialButton
             android:id="@+id/clear_cache_button"
-            style="@style/Widget.Material3.Button.OutlinedButton"
+            style="@style/QCleanerOutlinedButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="36dp"
             android:text="清除缓存" />
         <com.google.android.material.button.MaterialButton
             android:id="@+id/rebuild_cache_button"
-            style="@style/Widget.Material3.Button.OutlinedButton"
+            style="@style/QCleanerOutlinedButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"

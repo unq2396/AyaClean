@@ -22,6 +22,6 @@
         android:layout_marginTop="12dp"
         android:text="全部删除"
         android:textColor="@android:color/white"
-        app:backgroundTint="#DC3C46"
+        app:backgroundTint="@color/qcleaner_accent"
         xmlns:app="http://schemas.android.com/apk/res-auto" />
 </LinearLayout>

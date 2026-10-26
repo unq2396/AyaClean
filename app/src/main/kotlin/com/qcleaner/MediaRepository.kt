@@ -134,7 +134,9 @@ class MediaRepository(private val context: Context) {
                     bucketName = cursor.getString(bucketNameColumn),
                     relativePath = relativePathColumn.takeIf { it >= 0 && !cursor.isNull(it) }?.let(cursor::getString),
                     latitude = latitudeColumn.takeIf { it >= 0 && !cursor.isNull(it) }?.let(cursor::getDouble),
-                    longitude = longitudeColumn.takeIf { it >= 0 && !cursor.isNull(it) }?.let(cursor::getDouble)
+                    longitude = longitudeColumn.takeIf { it >= 0 && !cursor.isNull(it) }?.let(cursor::getDouble),
+                    mediaStoreDateTaken = mediaStoreDateTaken,
+                    dateAdded = cursor.getLong(addedColumn)
                 )
             }
         }

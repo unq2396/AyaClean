@@ -10,7 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.util.Size
 
-class PhotoHashCache(context: Context) : SQLiteOpenHelper(context, "photo_hash_cache.db", null, 1) {
+class PhotoHashCache(context: Context) : SQLiteOpenHelper(context, "photo_hash_cache.db", null, 2) {
     private val appContext = context.applicationContext
 
     data class Stats(val count: Int, val bytes: Long)
@@ -19,9 +19,40 @@ class PhotoHashCache(context: Context) : SQLiteOpenHelper(context, "photo_hash_c
             "CREATE TABLE photo_hash (uri TEXT PRIMARY KEY, modified INTEGER NOT NULL, size INTEGER NOT NULL, hash INTEGER NOT NULL, updated INTEGER NOT NULL)"
         )
         db.execSQL("CREATE INDEX photo_hash_updated ON photo_hash(updated)")
+        db.execSQL(
+            "CREATE TABLE photo_exif_date (uri TEXT PRIMARY KEY, modified INTEGER NOT NULL, size INTEGER NOT NULL, original_date INTEGER NOT NULL)"
+        )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS photo_exif_date (uri TEXT PRIMARY KEY, modified INTEGER NOT NULL, size INTEGER NOT NULL, original_date INTEGER NOT NULL)"
+            )
+        }
+    }
+
+    fun getExifDate(item: MediaItem): Long? {
+        readableDatabase.query(
+            "photo_exif_date", arrayOf("modified", "size", "original_date"), "uri = ?",
+            arrayOf(item.uri.toString()), null, null, null
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            if (cursor.getLong(0) != item.dateModified || cursor.getLong(1) != item.sizeBytes) return null
+            // 0 means the file was checked and has no EXIF capture date.
+            return cursor.getLong(2)
+        }
+    }
+
+    fun putExifDate(item: MediaItem, date: Long?) {
+        val values = ContentValues().apply {
+            put("uri", item.uri.toString())
+            put("modified", item.dateModified)
+            put("size", item.sizeBytes)
+            put("original_date", date ?: 0L)
+        }
+        writableDatabase.insertWithOnConflict("photo_exif_date", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
 
     fun getValidHash(item: MediaItem): Long? {
         readableDatabase.query(
@@ -47,10 +78,12 @@ class PhotoHashCache(context: Context) : SQLiteOpenHelper(context, "photo_hash_c
 
     fun remove(uri: Uri) {
         writableDatabase.delete("photo_hash", "uri = ?", arrayOf(uri.toString()))
+        writableDatabase.delete("photo_exif_date", "uri = ?", arrayOf(uri.toString()))
     }
 
     fun clearAll() {
         writableDatabase.delete("photo_hash", null, null)
+        writableDatabase.delete("photo_exif_date", null, null)
     }
 
     fun stats(): Stats {
