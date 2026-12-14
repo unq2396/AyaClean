@@ -1,20 +1,75 @@
-# AyaClean
+<div align="center">
+  <img src="app/src/main/res/drawable-nodpi/ayaclean_icon.webp" width="96" alt="AyaClean 图标">
+  <h1>AyaClean</h1>
+  <p>在 Android 手机上逐张挑选照片，按组对比相似画面，最后集中确认删除。</p>
+  <p>Android 8.0+ · Kotlin · 版本 1.0.0</p>
+</div>
 
-AyaClean 是一个 Android 照片清理器 MVP：逐张查看系统图库，上滑将照片加入 AyaClean 垃圾箱，在垃圾箱内批量确认删除。
+## 第一次整理照片
 
-## 当前功能
+1. 打开 AyaClean，授予照片访问权限。先选一个相册或月份，从一小批照片开始。
+2. 在「清理」页左右滑动浏览，点击照片全屏查看。想保留就继续浏览，想删除就向上滑动。
+3. 打开「垃圾箱」复查。误选的照片可以点「恢复」，也可以在清理时撤销上一步。
+4. 确认剩下的照片都不再需要后，点击「全部删除」。
 
-- MediaStore 图片扫描
-- 上滑加入待删除队列
-- 保留、撤销上一项操作
-- 垃圾箱查看和单张恢复
-- 批量删除并使用 Android 系统确认
-- 支持 Android 8.0/API 26 及以上
+> **上滑只做标记，不会释放存储空间。** AyaClean 的垃圾箱是本地待删除清单，只记录照片的系统标识和加入时间。原图仍在设备上，其他图库仍可能显示它。「恢复」会取消标记，无法找回已永久删除的文件。
 
-## 构建
+执行「全部删除」时，不同系统版本的行为有所区别。
 
-使用 Android Studio 打开项目根目录，等待 Gradle 同步后运行 `app`。需要 Android SDK 36 和 JDK 17。
+| 系统版本 | 删除流程 |
+| --- | --- |
+| Android 11 及以上 | 应用向系统提交删除请求，在系统对话框中确认或取消。 |
+| Android 8–10 | 应用直接尝试删除有权限操作的文件。点击前请完成复查，系统可能不会再次询问。 |
 
-## 删除语义
+## 怎样挑出连拍中值得保留的一张
 
-上滑不会立即删除文件，只会保存照片的 MediaStore URI。点击“全部删除”后，AyaClean 调用 `MediaStore.createDeleteRequest()`，由 Android 系统展示确认对话框；只有用户确认后才永久删除。
+在「清理」页选择相册和月份，打开「相似照片检测」。AyaClean 在设备上计算照片的感知哈希，用它比较画面，再根据你选择的时间和地点条件分组。
+
+| 筛选条件 | 如何调整 |
+| --- | --- |
+| 相似度阈值（50%–95%） | 调高后只匹配更接近的画面。如果同一组混入太多不同照片，可以先提高阈值。 |
+| 拍摄时间 | 整理连拍时缩短时间间隔。查找跨天保存的相似图片时关闭时间限制。 |
+| 拍摄地点 | 按拍摄位置之间的距离筛选。截图或转存图片常常没有位置数据，可允许缺少位置信息的照片参与比较。 |
+
+点选同组缩略图，放大查看表情、对焦和细节，再上滑标记不需要的照片。相似度只反映画面的接近程度，无法判断哪张更清晰。退出检测后，本次分组结果会清除。
+
+## 批量整理与缓存
+
+- **相册**支持按日期定位、长按多选和拖动框选。选中后可移动到其他相册，或批量加入垃圾箱。
+- **设置**中可以启用「后台构建缓存」，提前计算照片哈希。首次处理大量照片可能耗时较长，可查看进度、已缓存张数和空间占用。
+- 新增照片后可点「刷新缓存」。如需释放缓存空间，等构建结束后点「清除缓存」。此操作只清除哈希数据，后续检测会重新计算。
+
+## 权限与隐私
+
+应用通过 Android 的 MediaStore 读取系统图库。照片比对在本机完成，当前版本未声明网络权限。使用系统分享功能时，由你选择接收照片的应用。
+
+| 权限 | 用途 |
+| --- | --- |
+| 照片与存储 | Android 13 起读取图片，旧版系统使用存储权限。Android 10 及以下还声明写入权限，用于修改或删除文件。 |
+| 媒体位置信息 | 读取照片中已有的拍摄坐标，用于距离筛选。无需获取手机的实时位置。 |
+| 通知、前台服务与唤醒锁 | 在后台计算哈希并显示进度。系统省电策略可能延迟或暂停构建。 |
+
+如果图库中缺少照片，请先检查系统是否仅向 AyaClean 授权了部分照片，再检查当前相册、月份和垃圾箱中的待删除清单。
+
+## 从源码构建
+
+准备 JDK 17、Android SDK Platform 36 和 Build Tools 36.0.0。仓库未包含 Gradle Wrapper，请在本机安装 Gradle 8.14，并确保能在终端运行 `gradle` 和 `keytool`。通过 Android Studio 配置 SDK 路径，或设置环境变量 `ANDROID_HOME`。
+
+在项目根目录执行以下命令。调试签名使用项目根目录下的 `qcleaner-debug.keystore`。如果已有该文件，跳过生成步骤。
+
+```sh
+keytool -genkeypair -keystore qcleaner-debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+gradle :app:assembleDebug
+```
+
+生成的 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。连接已开启 USB 调试的设备后，也可以运行 `gradle :app:installDebug` 直接安装。上述密钥仅供本地调试使用。
+
+## 源码导览
+
+| 入口 | 职责 |
+| --- | --- |
+| [MainActivity.kt](app/src/main/kotlin/com/ayaclean/MainActivity.kt) | 页面切换、手势、照片预览和删除确认 |
+| [MediaRepository.kt](app/src/main/kotlin/com/ayaclean/MediaRepository.kt) | 查询系统图库和相册 |
+| [SimilarityDetector.kt](app/src/main/kotlin/com/ayaclean/SimilarityDetector.kt) | 计算感知哈希、比较照片并分组 |
+| [PhotoHashCache.kt](app/src/main/kotlin/com/ayaclean/PhotoHashCache.kt) · [CacheBuildForegroundService.kt](app/src/main/kotlin/com/ayaclean/CacheBuildForegroundService.kt) | 存储哈希和后台构建缓存 |
+| [TrashStore.kt](app/src/main/kotlin/com/ayaclean/TrashStore.kt) | 保存待删除清单和加入时间 |
