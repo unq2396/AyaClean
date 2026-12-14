@@ -1,4 +1,4 @@
-package com.qcleaner
+package com.ayaclean
 
 import android.net.Uri
 

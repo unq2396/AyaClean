@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.QCleaner" parent="Theme.Material3.Dark.NoActionBar">
+    <style name="Theme.AyaClean" parent="Theme.Material3.Dark.NoActionBar">
         <item name="android:windowBackground">@color/qcleaner_background</item>
         <item name="android:windowSplashScreenBackground">@color/qcleaner_background</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_empty</item>

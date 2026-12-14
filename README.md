@@ -1,6 +1,6 @@
-# QCleaner
+# AyaClean
 
-QCleaner 是一个 Android 照片清理器 MVP：逐张查看系统图库，上滑将照片加入 QCleaner 垃圾箱，在垃圾箱内批量确认删除。
+AyaClean 是一个 Android 照片清理器 MVP：逐张查看系统图库，上滑将照片加入 AyaClean 垃圾箱，在垃圾箱内批量确认删除。
 
 ## 当前功能
 
@@ -17,4 +17,4 @@ QCleaner 是一个 Android 照片清理器 MVP：逐张查看系统图库，上�
 
 ## 删除语义
 
-上滑不会立即删除文件，只会保存照片的 MediaStore URI。点击“全部删除”后，QCleaner 调用 `MediaStore.createDeleteRequest()`，由 Android 系统展示确认对话框；只有用户确认后才永久删除。
+上滑不会立即删除文件，只会保存照片的 MediaStore URI。点击“全部删除”后，AyaClean 调用 `MediaStore.createDeleteRequest()`，由 Android 系统展示确认对话框；只有用户确认后才永久删除。

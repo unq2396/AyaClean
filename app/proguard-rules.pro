@@ -1,1 +1,1 @@
-# QCleaner MVP intentionally keeps the default rules.
+# AyaClean intentionally keeps the default rules.

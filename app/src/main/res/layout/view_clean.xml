@@ -47,7 +47,7 @@
         android:orientation="horizontal">
         <com.google.android.material.button.MaterialButton
             android:id="@+id/previous_button"
-            style="@style/QCleanerCleanButton"
+            style="@style/AyaCleanCleanButton"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
@@ -57,7 +57,7 @@
             app:iconPadding="0dp" />
         <com.google.android.material.button.MaterialButton
             android:id="@+id/trash_current_button"
-            style="@style/QCleanerCleanButton"
+            style="@style/AyaCleanCleanButton"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
@@ -68,7 +68,7 @@
             app:iconPadding="0dp" />
         <com.google.android.material.button.MaterialButton
             android:id="@+id/share_button"
-            style="@style/QCleanerCleanButton"
+            style="@style/AyaCleanCleanButton"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
@@ -79,7 +79,7 @@
             app:iconPadding="0dp" />
         <com.google.android.material.button.MaterialButton
             android:id="@+id/move_current_button"
-            style="@style/QCleanerCleanButton"
+            style="@style/AyaCleanCleanButton"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
@@ -91,7 +91,7 @@
             app:iconSize="24dp" />
         <com.google.android.material.button.MaterialButton
             android:id="@+id/next_button"
-            style="@style/QCleanerCleanButton"
+            style="@style/AyaCleanCleanButton"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"

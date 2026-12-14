@@ -1,4 +1,4 @@
-package com.qcleaner
+package com.ayaclean
 
 import android.Manifest
 import android.app.Activity
@@ -27,6 +27,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.util.Size
 import android.util.LruCache
@@ -50,6 +52,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomnavigation.BottomNavigationView
@@ -91,18 +94,32 @@ class MainActivity : Activity() {
     private var completionLastPhoto: MediaItem? = null
     private var similaritySession: SimilarDetectionSession? = null
     @Volatile private var similarityMode = false
+    @Volatile private var similarityDetectionRunning = false
+    @Volatile private var similarityDetectionProgress = 0
     private val similarityExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val cacheExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val cacheBuildRunning = AtomicBoolean(false)
     @Volatile private var cacheBuildCancelled = false
+    @Volatile private var cacheBuildDone = 0
+    @Volatile private var cacheBuildTotal = 0
+    @Volatile private var cacheLastPublishedAt = 0L
+    private var cacheToastOnFinish = false
+    private var cacheUiWasActive = false
+    private var cacheLastStatsAt = 0L
+    private var displayedCacheDone = 0
+    private var displayedCacheBytes = 0L
+    private var displayedCacheCount = 0
+    private var cacheProgressAnimator: ValueAnimator? = null
+    private var cacheStatsAnimator: ValueAnimator? = null
     private val cacheNotificationId = 2001
-    private val cacheNotificationChannel = "qcleaner_cache_build"
+    private val cacheNotificationChannel = "qcleaner_cache_build_v3"
     private var currentIndex = 0
     private var mode = Mode.CLEAN
     private var lastAction: Action? = null
     private var downY = 0f
     private var downX = 0f
     private var isAnimating = false
+    private var lastHorizontalButtonTapAt = 0L
     private var isTabSwitchAnimating = false
     private var preserveCleanPage = false
     private var similarityIndicatorX: Float? = null
@@ -183,6 +200,43 @@ class MainActivity : Activity() {
     private var pendingMoveRelativePath: String? = null
     private var pendingMoveFromClean = false
     private val mediaStoreHandler = Handler(Looper.getMainLooper())
+    private val cacheUiSyncRunnable = object : Runnable {
+        override fun run() {
+            val active = getPreferences(MODE_PRIVATE).getBoolean("cache_build_active", false)
+            if (active) {
+                syncCacheBuildProgress()
+                cacheBuildRunning.set(true)
+                cacheUiWasActive = true
+                if (cacheBuildTotal > 0) {
+                    // The foreground service initially posts a preparation
+                    // notification. Republish the persisted progress here so
+                    // the notification and settings page cannot diverge.
+                    updateCacheNotification(cacheBuildDone, cacheBuildTotal)
+                }
+                if (mode == Mode.SETTINGS) setCacheActionButtonsEnabled(false)
+                val now = System.currentTimeMillis()
+                if (mode == Mode.SETTINGS && now - cacheLastStatsAt >= 1000L) {
+                    settingsView?.let {
+                        cacheLastStatsAt = now
+                        updateSettingsStats(it)
+                    }
+                }
+                mediaStoreHandler.postDelayed(this, 500L)
+            } else {
+                val finishedTotal = cacheBuildTotal
+                val shouldToast = cacheToastOnFinish && cacheUiWasActive
+                cacheBuildRunning.set(false)
+                syncCacheBuildProgress()
+                if (shouldToast) {
+                    showToast(if (finishedTotal > 0) "缓存刷新完成" else "缓存已是最新")
+                    cacheToastOnFinish = false
+                }
+                cacheUiWasActive = false
+                if (mode == Mode.SETTINGS) setCacheActionButtonsEnabled(true)
+                settingsView?.let { updateSettingsStats(it) }
+            }
+        }
+    }
     private var mediaStoreObserver: ContentObserver? = null
     private var mediaStoreRefreshPending = false
     private val exifOrderingRunning = AtomicBoolean(false)
@@ -273,7 +327,7 @@ class MainActivity : Activity() {
             else if (mode == Mode.ALBUM && !similarityMode) showAlbumDatePicker()
         }
         monthHeader.setOnClickListener {
-            if (mode == Mode.CLEAN && !similarityMode && headerLoading.visibility != View.VISIBLE) {
+            if (mode == Mode.CLEAN && !similarityMode && !similarityDetectionRunning && headerLoading.visibility != View.VISIBLE) {
                 monthPickerExpanded = true
                 animateMonthArrow(true)
                 subtitle.text = cleanProgressText()
@@ -308,6 +362,7 @@ class MainActivity : Activity() {
         repository = MediaRepository(this)
         trashStore = TrashStore(this)
         hashCache = PhotoHashCache(this)
+        cleanupLegacyCacheNotificationChannels()
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -491,7 +546,7 @@ class MainActivity : Activity() {
             .putBoolean("startup_permissions_requested", true)
             .apply()
         startupPermissionFlow = false
-        if (hasPhotoPermission()) refresh() else showMessage("QCleaner 需要照片访问权限")
+        if (hasPhotoPermission()) refresh() else showMessage("AyaClean 需要照片访问权限")
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
@@ -499,7 +554,7 @@ class MainActivity : Activity() {
         if (requestCode == permissionRequest) {
             if (startupPermissionFlow) requestNextStartupPermission()
             else if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) refreshWithMediaLocationPermission()
-            else showMessage("QCleaner 需要照片访问权限")
+            else showMessage("AyaClean 需要照片访问权限")
         } else if (requestCode == mediaLocationPermissionRequest) {
             if (startupPermissionFlow) requestNextStartupPermission() else refresh()
         }
@@ -592,51 +647,79 @@ class MainActivity : Activity() {
         albumSession++
     }
 
+    private fun isBatteryOptimizationIgnored(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val powerManager = getSystemService(PowerManager::class.java) ?: return false
+        return powerManager.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun showBatteryOptimizationGuide() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("后台缓存提示")
+            .setMessage("当前应用仍受到系统省电策略限制，后台缓存可能会暂停或延迟。建议在系统设置中关闭 AyaClean 的耗电行为控制。缓存构建仍会继续启用。")
+            .setPositiveButton("知道了", null)
+            .show()
+    }
+
     private fun maybeStartBackgroundCacheBuild(showCompletionToast: Boolean = false) {
         if (!getPreferences(MODE_PRIVATE).getBoolean("background_cache_enabled", false)) return
-        if (similarityMode || headerLoading.visibility == View.VISIBLE || !hasPhotoPermission()) return
+        if (showCompletionToast) cacheToastOnFinish = true
+        if (similarityMode || !hasPhotoPermission()) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) requestNotificationPermissionIfNeeded()
+        if (getPreferences(MODE_PRIVATE).getBoolean("cache_build_active", false)) {
+            syncCacheBuildProgress()
+            cacheBuildRunning.set(true)
+            cacheUiWasActive = true
+            runOnUiThread { setCacheActionButtonsEnabled(false) }
+            startCacheForegroundService()
+            mediaStoreHandler.removeCallbacks(cacheUiSyncRunnable)
+            mediaStoreHandler.post(cacheUiSyncRunnable)
+            return
+        }
         if (!cacheBuildRunning.compareAndSet(false, true)) return
         cacheBuildCancelled = false
+        cacheBuildDone = 0
+        cacheBuildTotal = 0
+        cacheUiWasActive = true
         runOnUiThread { setCacheActionButtonsEnabled(false) }
-        cacheExecutor.execute {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-            var notificationShown = false
-            var completed = false
-            try {
-                val trash = trashStore.load()
-                val pending = repository.queryImages()
-                    .filterNot { it.uri.toString() in trash }
-                    .filter { hashCache.getValidHash(it) == null }
-                if (pending.isEmpty()) {
-                    if (showCompletionToast) runOnUiThread { showToast("缓存已是最新") }
-                    return@execute
-                }
-                notificationShown = true
-                updateCacheNotification(0, pending.size)
-                for ((index, item) in pending.withIndex()) {
-                    if (cacheBuildCancelled || similarityMode) break
-                    if (hashCache.getValidHash(item) == null) {
-                        hashCache.put(item, hashCache.calculateHash(item))
-                    }
-                    updateCacheNotification(index + 1, pending.size)
-                    // 给前台交互让出一点时间，避免持续读取缩略图影响滑动。
-                    Thread.sleep(10L)
-                }
-                completed = !cacheBuildCancelled && !similarityMode
-            } catch (_: Throwable) {
-                // 缓存属于可重建数据，单张损坏或读取失败不应影响主流程。
-            } finally {
-                cacheBuildRunning.set(false)
-                if (notificationShown) cancelCacheNotification()
-                runOnUiThread { setCacheActionButtonsEnabled(true) }
-                if (showCompletionToast && completed) runOnUiThread { showToast("缓存刷新完成") }
-            }
-        }
+        getPreferences(MODE_PRIVATE).edit().putBoolean("cache_build_active", true).apply()
+        startCacheForegroundService()
+        mediaStoreHandler.removeCallbacks(cacheUiSyncRunnable)
+        mediaStoreHandler.post(cacheUiSyncRunnable)
+    }
+
+    private fun syncCacheBuildProgress() {
+        val prefs = getPreferences(MODE_PRIVATE)
+        cacheBuildDone = prefs.getInt("cache_build_done", 0).coerceAtLeast(0)
+        cacheBuildTotal = prefs.getInt("cache_build_total", 0).coerceAtLeast(0)
     }
 
     private fun stopBackgroundCacheBuild() {
         cacheBuildCancelled = true
+        cacheBuildRunning.set(false)
+        getPreferences(MODE_PRIVATE).edit()
+            .remove("cache_build_active")
+            .remove("cache_build_total")
+            .remove("cache_build_done")
+            .apply()
+        cacheBuildDone = 0
+        cacheBuildTotal = 0
+        mediaStoreHandler.removeCallbacks(cacheUiSyncRunnable)
         cancelCacheNotification()
+        stopCacheForegroundService()
+        setCacheActionButtonsEnabled(true)
+    }
+
+    private fun startCacheForegroundService() {
+        val intent = Intent(this, CacheBuildForegroundService::class.java)
+            .setAction(CacheBuildForegroundService.ACTION_START)
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun stopCacheForegroundService() {
+        stopService(Intent(this, CacheBuildForegroundService::class.java).setAction(CacheBuildForegroundService.ACTION_STOP))
     }
 
     private fun ensureCacheNotificationChannel() {
@@ -646,28 +729,51 @@ class MainActivity : Activity() {
                 NotificationChannel(
                     cacheNotificationChannel,
                     "后台缓存构建",
-                    NotificationManager.IMPORTANCE_LOW
-                ).apply { description = "QCleaner 后台生成照片相似检测缓存" }
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply { description = "AyaClean 后台生成照片相似检测缓存" }
             )
         }
     }
 
-    private fun updateCacheNotification(done: Int, total: Int) {
+    private fun cleanupLegacyCacheNotificationChannels() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(NotificationManager::class.java)
+        listOf("qcleaner_cache_build", "qcleaner_cache_build_v2")
+            .filter { it != cacheNotificationChannel }
+            .forEach(manager::deleteNotificationChannel)
+    }
+
+    private fun updateCacheNotification(done: Int, total: Int, force: Boolean = false) {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return
+        val now = System.currentTimeMillis()
+        if (!force && done < total && now - cacheLastPublishedAt < 300L) return
+        cacheLastPublishedAt = now
         ensureCacheNotificationChannel()
         val percent = (done * 100 / total.coerceAtLeast(1)).coerceIn(0, 100)
         val notification = NotificationCompat.Builder(this, cacheNotificationChannel)
             .setSmallIcon(R.drawable.ic_similarity)
-            .setContentTitle("QCleaner 正在构建缓存")
-            .setContentText("$done/$total 张 · $percent%")
+            .setContentTitle("AyaClean 正在构建缓存")
+            .setContentText("$done/$total · $percent%")
             .setProgress(total, done, false)
             .setOngoing(true)
+            .setAutoCancel(false)
             .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
+        cacheBuildDone = done
+        cacheBuildTotal = total
+        getPreferences(MODE_PRIVATE).edit()
+            .putBoolean("cache_build_active", true)
+            .putInt("cache_build_done", done)
+            .putInt("cache_build_total", total)
+            .apply()
         NotificationManagerCompat.from(this).notify(cacheNotificationId, notification)
+        runOnUiThread { updateCacheProgressUi() }
     }
 
     private fun cancelCacheNotification() {
@@ -708,11 +814,14 @@ class MainActivity : Activity() {
         }
         saveBrowseState()
         bottomNavigation.menu.findItem(R.id.nav_clean).isChecked = true
-        title.text = if (similarityMode) "相似照片检测" else getString(R.string.app_name)
+        title.text = if (similarityMode || similarityDetectionRunning) "相似照片检测" else getString(R.string.app_name)
         monthHeader.visibility = View.VISIBLE
-        monthHeader.isEnabled = !similarityMode
-        monthArrow.visibility = if (similarityMode) View.GONE else View.VISIBLE
-        similarityButton.visibility = View.VISIBLE
+        monthHeader.isEnabled = !similarityMode && !similarityDetectionRunning
+        monthArrow.visibility = if (similarityMode || similarityDetectionRunning) View.GONE else View.VISIBLE
+        similarityButton.visibility = if (similarityDetectionRunning) View.GONE else View.VISIBLE
+        if (similarityDetectionRunning) {
+            subtitle.text = "正在计算相似照片 ${similarityDetectionProgress}%"
+        }
         monthArrow.rotation = if (monthPickerExpanded) 90f else 0f
         configureHeaderAction(calendar = false)
         findViewById<MaterialButton>(R.id.hint_button).visibility = View.VISIBLE
@@ -797,13 +906,21 @@ class MainActivity : Activity() {
         }
         shareButton.setOnClickListener { sharePhoto(item) }
         previousButton.setOnClickListener {
+            if (isAnimating) return@setOnClickListener
             if (previous != null && imageReady(previousImage, previous)) {
-                animateHorizontalSwipe(currentCard, previousCard, Swipe.RIGHT, stack.width) { preserveCleanPage = true; currentIndex--; renderClean() }
+                val duration = horizontalButtonAnimationDuration()
+                animateHorizontalSwipe(currentCard, previousCard, Swipe.RIGHT, stack.width, duration) {
+                    preserveCleanPage = true; currentIndex--; renderClean()
+                }
             } else if (previous != null) showToast("上一张图片正在加载")
         }
         nextButton.setOnClickListener {
+            if (isAnimating) return@setOnClickListener
             if (next != null && imageReady(nextImage, next)) {
-                animateHorizontalSwipe(currentCard, nextCard, Swipe.LEFT, stack.width) { preserveCleanPage = true; currentIndex++; renderClean() }
+                val duration = horizontalButtonAnimationDuration()
+                animateHorizontalSwipe(currentCard, nextCard, Swipe.LEFT, stack.width, duration) {
+                    preserveCleanPage = true; currentIndex++; renderClean()
+                }
             } else if (next != null) showToast("下一张图片正在加载")
             else if (currentIndex == photos.lastIndex) {
                 completeFromLast(item, currentCard)
@@ -923,6 +1040,7 @@ class MainActivity : Activity() {
         val timeLabels = arrayOf("1min", "5min", "10min", "30min", "1h", "6h", "12h", "24h", "7d")
         val savedTimeMinutes = prefs.getInt("similar_time_minutes", 5)
         val savedPlaceEnabled = prefs.getBoolean("similar_place_enabled", true)
+        val savedAllowMissingLocation = prefs.getBoolean("similar_allow_missing_location", true)
         val placeOptions = intArrayOf(10, 50, 100, 500, 1000, 5000, 10000)
         val placeLabels = arrayOf("10m", "50m", "100m", "500m", "1km", "5km", "10km")
         val savedPlaceMeters = prefs.getInt("similar_place_meters", 50)
@@ -969,6 +1087,17 @@ class MainActivity : Activity() {
                 intArrayOf(accent, 0x6678A0A0.toInt())
             )
         }
+        val missingLocationSwitch = android.widget.Switch(this).apply {
+            text = "无 GPS 照片仍参与检测"
+            isChecked = savedAllowMissingLocation
+            isEnabled = savedPlaceEnabled
+            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+            trackTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(accent, 0x6678A0A0.toInt())
+            )
+        }
+        placeSwitch.setOnCheckedChangeListener { _, enabled -> missingLocationSwitch.isEnabled = enabled }
         val placeValue = TextView(this).apply { text = "地点范围：${placeLabels[initialPlaceIndex]}"; setTextColor(Color.WHITE) }
         val placeSeek = android.widget.SeekBar(this).apply {
             max = placeOptions.lastIndex
@@ -1005,9 +1134,10 @@ class MainActivity : Activity() {
             val inset = (24 * resources.displayMetrics.density).toInt()
             view.setPadding(inset, view.paddingTop, view.paddingRight, view.paddingBottom)
         }
-        listOf(timeValue, timeSeek, placeValue, placeSeek).forEach(::indent)
+        listOf(timeValue, timeSeek, placeValue, placeSeek, missingLocationSwitch).forEach(::indent)
         addSpaced(timeSwitch, 4); addSpaced(timeValue, 8); addSpaced(timeSeek, 2)
         addSpaced(placeSwitch, 18); addSpaced(placeValue, 8); addSpaced(placeSeek, 2)
+        addSpaced(missingLocationSwitch, 8)
         addSpaced(thresholdValue, 18); addSpaced(thresholdSeek, 2)
         val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("相似照片检测")
@@ -1019,11 +1149,13 @@ class MainActivity : Activity() {
                     .putInt("similar_time_minutes", timeOptions[timeSeek.progress.coerceIn(timeOptions.indices)])
                     .putBoolean("similar_place_enabled", placeSwitch.isChecked)
                     .putInt("similar_place_meters", placeOptions[placeSeek.progress.coerceIn(placeOptions.indices)])
+                    .putBoolean("similar_allow_missing_location", missingLocationSwitch.isChecked)
                     .apply()
                 startSimilarityDetection(
                     if (timeSwitch.isChecked) timeOptions[timeSeek.progress.coerceIn(timeOptions.indices)] else 0,
                     if (placeSwitch.isChecked) placeOptions[placeSeek.progress.coerceIn(placeOptions.indices)] else 0,
-                    50 + thresholdSeek.progress
+                    50 + thresholdSeek.progress,
+                    missingLocationSwitch.isChecked
                 )
             }
             .show()
@@ -1031,7 +1163,12 @@ class MainActivity : Activity() {
         dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setTextColor(accent)
     }
 
-    private fun startSimilarityDetection(timeMinutes: Int, distanceMeters: Int, threshold: Int) {
+    private fun startSimilarityDetection(
+        timeMinutes: Int,
+        distanceMeters: Int,
+        threshold: Int,
+        allowMissingLocation: Boolean = true
+    ) {
         stopBackgroundCacheBuild()
         val source = filteredCleanPhotos()
         if (source.size < 2) {
@@ -1042,13 +1179,21 @@ class MainActivity : Activity() {
         similarityButton.visibility = View.GONE
         monthHeader.isEnabled = false
         monthArrow.visibility = View.GONE
+        similarityDetectionRunning = true
+        similarityDetectionProgress = 0
         title.text = "相似照片检测"
         subtitle.text = "正在计算相似照片 0%"
         similarityExecutor.execute {
-            val groups = SimilarityDetector(this).detect(source, timeMinutes, distanceMeters, threshold) { progress ->
-                runOnUiThread { if (mode == Mode.CLEAN) subtitle.text = "正在计算相似照片 $progress%" }
+            val groups = SimilarityDetector(this).detect(source, timeMinutes, distanceMeters, threshold, allowMissingLocation) { progress ->
+                similarityDetectionProgress = progress
+                runOnUiThread {
+                    if (mode == Mode.CLEAN && similarityDetectionRunning) {
+                        subtitle.text = "正在计算相似照片 $progress%"
+                    }
+                }
             }
                 runOnUiThread {
+                    similarityDetectionRunning = false
                     headerLoading.visibility = View.GONE
                     similarityButton.visibility = View.VISIBLE
                     monthHeader.isEnabled = true
@@ -1060,7 +1205,7 @@ class MainActivity : Activity() {
                     subtitle.text = cleanProgressText()
                     showSimilarityResultDialog(detectionSourceCount, groups, timeMinutes, distanceMeters, threshold)
                     } else {
-                        similaritySession = SimilarDetectionSession(selectedAlbumId, cleanMonth, timeMinutes, distanceMeters, threshold, groups.toMutableList())
+                        similaritySession = SimilarDetectionSession(selectedAlbumId, cleanMonth, timeMinutes, distanceMeters, threshold, groups.toMutableList(), allowMissingLocation)
                         similarityMode = true
                         photos = groups.flatMap { group -> group.photos.map { it.item } }
                         currentIndex = 0
@@ -3266,6 +3411,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderSettings() {
+        syncCacheBuildProgress()
         bottomNavigation.visibility = View.VISIBLE
         content.setPadding(
             (24 * resources.displayMetrics.density).toInt(), 0,
@@ -3297,6 +3443,9 @@ class MainActivity : Activity() {
         cacheSwitch.isChecked = getPreferences(MODE_PRIVATE)
             .getBoolean("background_cache_enabled", false)
         cacheSwitch.setOnCheckedChangeListener { _, enabled ->
+            if (enabled && !isBatteryOptimizationIgnored()) {
+                showBatteryOptimizationGuide()
+            }
             getPreferences(MODE_PRIVATE).edit()
                 .putBoolean("background_cache_enabled", enabled)
                 .apply()
@@ -3307,9 +3456,18 @@ class MainActivity : Activity() {
                     requestNotificationPermissionIfNeeded()
                 } else {
                     maybeStartBackgroundCacheBuild()
+                    showToast("已开始刷新缓存")
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        if (getPreferences(MODE_PRIVATE).getBoolean("background_cache_enabled", false) &&
+                            !cacheBuildRunning.get()
+                        ) maybeStartBackgroundCacheBuild()
+                    }, 1500L)
                 }
             } else {
+                val wasBuilding = cacheBuildRunning.get() ||
+                    getPreferences(MODE_PRIVATE).getBoolean("cache_build_active", false)
                 stopBackgroundCacheBuild()
+                showToast(if (wasBuilding) "已停止构建" else "已关闭后台构建缓存")
             }
         }
         clearCacheButton.setOnClickListener {
@@ -3318,11 +3476,23 @@ class MainActivity : Activity() {
                 .setMessage("将删除所有照片哈希缓存，但不会删除照片。确定继续吗？")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("清除") { _, _ ->
+                    if (cacheBuildRunning.get()) {
+                        showToast("缓存正在构建，请完成后再清除")
+                        return@setPositiveButton
+                    }
                     stopBackgroundCacheBuild()
+                    getPreferences(MODE_PRIVATE).edit()
+                        .remove("cache_build_active")
+                        .remove("cache_build_total")
+                        .remove("cache_build_done")
+                        .apply()
                     cacheExecutor.execute {
                         hashCache.clearAll()
                         runOnUiThread {
-                            if (mode == Mode.SETTINGS) updateSettingsStats(view)
+                            if (mode == Mode.SETTINGS) {
+                                view.findViewById<TextView>(R.id.cache_status)?.text = "缓存已清除"
+                                updateSettingsStats(view)
+                            }
                             showToast("缓存已清除")
                         }
                     }
@@ -3337,10 +3507,13 @@ class MainActivity : Activity() {
                 showToast("请先启用后台构建缓存")
                 return@setOnClickListener
             }
-            stopBackgroundCacheBuild()
+            if (cacheBuildRunning.get()) {
+                showToast("缓存正在构建中")
+                return@setOnClickListener
+            }
             maybeStartBackgroundCacheBuild(showCompletionToast = true)
             updateSettingsStats(view)
-            showToast("已开始增量刷新缓存")
+            showToast("已开始刷新缓存")
         }
         content.addView(view)
         setCacheActionButtonsEnabled(!cacheBuildRunning.get())
@@ -3350,8 +3523,46 @@ class MainActivity : Activity() {
     private fun setCacheActionButtonsEnabled(enabled: Boolean) {
         val view = settingsView ?: return
         if (view.parent == null || mode != Mode.SETTINGS) return
-        view.findViewById<MaterialButton>(R.id.clear_cache_button)?.isEnabled = enabled
-        view.findViewById<MaterialButton>(R.id.rebuild_cache_button)?.isEnabled = enabled
+        view.findViewById<MaterialButton>(R.id.clear_cache_button)?.apply {
+            isEnabled = enabled
+            alpha = if (enabled) 1f else 0.45f
+        }
+        view.findViewById<MaterialButton>(R.id.rebuild_cache_button)?.apply {
+            isEnabled = enabled
+            alpha = if (enabled) 1f else 0.45f
+        }
+        view.findViewById<TextView>(R.id.cache_status)?.text = if (enabled) {
+            cacheProgressAnimator?.cancel()
+            "缓存已最新"
+        } else if (cacheBuildTotal <= 0) {
+            "正在准备缓存…"
+        } else {
+            animateCacheProgress(view, cacheBuildDone, cacheBuildTotal)
+            "正在构建缓存：$displayedCacheDone/$cacheBuildTotal（${cacheBuildDone * 100 / cacheBuildTotal.coerceAtLeast(1)}%）"
+        }
+    }
+
+    private fun animateCacheProgress(view: View, targetDone: Int, total: Int) {
+        val start = displayedCacheDone
+        cacheProgressAnimator?.cancel()
+        cacheProgressAnimator = ValueAnimator.ofInt(start, targetDone.coerceIn(0, total)).apply {
+            duration = 280L
+            addUpdateListener {
+                displayedCacheDone = it.animatedValue as Int
+                val percent = displayedCacheDone * 100 / total.coerceAtLeast(1)
+                view.findViewById<TextView>(R.id.cache_status)?.text =
+                    "正在构建缓存：$displayedCacheDone/$total（$percent%）"
+            }
+            start()
+        }
+    }
+
+    private fun updateCacheProgressUi() {
+        if (mode != Mode.SETTINGS) return
+        val view = settingsView ?: return
+        if (view.parent == null) return
+        syncCacheBuildProgress()
+        if (cacheBuildRunning.get()) setCacheActionButtonsEnabled(false)
     }
 
     private fun updateSettingsStats(view: View) {
@@ -3359,8 +3570,22 @@ class MainActivity : Activity() {
             val stats = hashCache.stats()
             runOnUiThread {
                 if (mode != Mode.SETTINGS || view.parent == null) return@runOnUiThread
-                view.findViewById<TextView>(R.id.cache_count).text = "已缓存照片：${stats.count} 张"
-                view.findViewById<TextView>(R.id.cache_size).text = "缓存占用空间：${formatBytes(stats.bytes)}"
+                val countStart = displayedCacheCount
+                val bytesStart = displayedCacheBytes
+                cacheStatsAnimator?.cancel()
+                cacheStatsAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 280L
+                    addUpdateListener {
+                        val t = it.animatedFraction
+                        val count = (countStart + (stats.count - countStart) * t).toInt()
+                        val bytes = (bytesStart + (stats.bytes - bytesStart) * t).toLong()
+                        displayedCacheCount = count
+                        displayedCacheBytes = bytes
+                        view.findViewById<TextView>(R.id.cache_count).text = "已缓存照片：$count 张"
+                        view.findViewById<TextView>(R.id.cache_size).text = "缓存占用空间：${formatBytes(bytes)}"
+                    }
+                    start()
+                }
             }
         }
     }
@@ -3381,7 +3606,7 @@ class MainActivity : Activity() {
         val view = LayoutInflater.from(this).inflate(R.layout.view_trash, content, false)
         val list = view.findViewById<LinearLayout>(R.id.trash_list)
         list.layoutTransition = LayoutTransition().apply {
-            setDuration(110L)
+            setDuration(60L)
             enableTransitionType(LayoutTransition.DISAPPEARING)
             enableTransitionType(LayoutTransition.CHANGING)
         }
@@ -3422,7 +3647,7 @@ class MainActivity : Activity() {
         row.animate()
             .translationX(-distance)
             .alpha(0f)
-            .setDuration(260L)
+            .setDuration(120L)
             .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f))
             .withEndAction {
                 row.animate().cancel()
@@ -3651,13 +3876,28 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun animateHorizontalSwipe(current: View, adjacent: View, direction: Swipe, width: Int, onEnd: () -> Unit) {
+    private fun horizontalButtonAnimationDuration(): Long {
+        val now = SystemClock.uptimeMillis()
+        val interval = if (lastHorizontalButtonTapAt == 0L) 130L else now - lastHorizontalButtonTapAt
+        lastHorizontalButtonTapAt = now
+        return interval.coerceIn(55L, 130L)
+    }
+
+    private fun animateHorizontalSwipe(
+        current: View,
+        adjacent: View,
+        direction: Swipe,
+        width: Int,
+        duration: Long = 130L,
+        onEnd: () -> Unit
+    ) {
+        if (isAnimating) return
         isAnimating = true
         val out = if (direction == Swipe.LEFT) -width.toFloat() else width.toFloat()
         current.animate().cancel()
         adjacent.animate().cancel()
         AnimatorSet().apply {
-            duration = 130L
+            setDuration(duration.coerceIn(55L, 130L))
             interpolator = DecelerateInterpolator(1.7f)
             playTogether(
                 ObjectAnimator.ofFloat(current, View.TRANSLATION_X, current.translationX, out),
@@ -3828,11 +4068,13 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         mediaStoreHandler.removeCallbacks(mediaStoreRefreshRunnable)
-        stopBackgroundCacheBuild()
+        val cacheStillRunning = cacheBuildRunning.get() ||
+            getPreferences(MODE_PRIVATE).getBoolean("cache_build_active", false)
+        if (!cacheStillRunning) stopBackgroundCacheBuild()
         thumbnailExecutor.shutdownNow()
         fullImageExecutor.shutdownNow()
         similarityExecutor.shutdownNow()
-        cacheExecutor.shutdownNow()
+        if (!cacheStillRunning) cacheExecutor.shutdownNow()
         hashCache.close()
         super.onDestroy()
     }

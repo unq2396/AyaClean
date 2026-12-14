@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.QCleaner" parent="Theme.Material3.Dark.NoActionBar">
+    <style name="Theme.AyaClean" parent="Theme.Material3.Dark.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="colorPrimary">@color/qcleaner_accent</item>
         <item name="colorOnPrimary">@android:color/white</item>
@@ -14,32 +14,32 @@
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
         <item name="android:windowActionModeOverlay">true</item>
-        <item name="materialAlertDialogTheme">@style/ThemeOverlay.QCleaner.MaterialAlertDialog</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.AyaClean.MaterialAlertDialog</item>
     </style>
 
-    <style name="QCleanerOutlinedButton" parent="Widget.Material3.Button.OutlinedButton">
+    <style name="AyaCleanOutlinedButton" parent="Widget.Material3.Button.OutlinedButton">
         <item name="strokeColor">@color/qcleaner_accent</item>
         <item name="android:textColor">@color/qcleaner_accent</item>
         <item name="iconTint">@color/qcleaner_accent</item>
         <item name="rippleColor">@color/clean_button_ripple</item>
     </style>
 
-    <style name="QCleanerCleanButton" parent="Widget.Material3.Button.OutlinedButton">
+    <style name="AyaCleanCleanButton" parent="Widget.Material3.Button.OutlinedButton">
         <item name="strokeColor">@color/clean_button_tint</item>
         <item name="android:textColor">@color/clean_button_tint</item>
         <item name="iconTint">@color/clean_button_tint</item>
         <item name="rippleColor">@android:color/transparent</item>
     </style>
 
-    <style name="ThemeOverlay.QCleaner.MaterialAlertDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+    <style name="ThemeOverlay.AyaClean.MaterialAlertDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
         <item name="colorPrimary">@color/qcleaner_accent</item>
         <item name="colorSecondary">@color/qcleaner_accent</item>
-        <item name="buttonBarPositiveButtonStyle">@style/QCleanerDialogButton</item>
-        <item name="buttonBarNegativeButtonStyle">@style/QCleanerDialogButton</item>
-        <item name="buttonBarNeutralButtonStyle">@style/QCleanerDialogButton</item>
+        <item name="buttonBarPositiveButtonStyle">@style/AyaCleanDialogButton</item>
+        <item name="buttonBarNegativeButtonStyle">@style/AyaCleanDialogButton</item>
+        <item name="buttonBarNeutralButtonStyle">@style/AyaCleanDialogButton</item>
     </style>
 
-    <style name="QCleanerDialogButton" parent="Widget.Material3.Button.TextButton">
+    <style name="AyaCleanDialogButton" parent="Widget.Material3.Button.TextButton">
         <item name="android:textColor">@color/qcleaner_accent</item>
         <item name="iconTint">@color/qcleaner_accent</item>
         <item name="rippleColor">@android:color/transparent</item>

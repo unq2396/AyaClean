@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "QCleaner"
+rootProject.name = "AyaClean"
 include(":app")

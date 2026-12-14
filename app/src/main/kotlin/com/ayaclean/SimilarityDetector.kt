@@ -1,4 +1,4 @@
-package com.qcleaner
+package com.ayaclean
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -30,6 +30,7 @@ data class SimilarDetectionSession(
     val distanceMeters: Int,
     val threshold: Int,
     val groups: MutableList<SimilarPhotoGroup>,
+    val allowMissingLocation: Boolean = true,
     var groupIndex: Int = 0,
     var photoIndex: Int = 0
 )
@@ -43,6 +44,7 @@ class SimilarityDetector(private val context: Context) {
         timeMinutes: Int,
         distanceMeters: Int,
         threshold: Int,
+        allowMissingLocation: Boolean = true,
         onProgress: (Int) -> Unit
     ): List<SimilarPhotoGroup> {
         val groups = mutableListOf<SimilarPhotoGroup>()
@@ -57,7 +59,7 @@ class SimilarityDetector(private val context: Context) {
                 val sameTime = timeMinutes <= 0 ||
                     (item.dateTaken > 0 && representative.dateTaken > 0 &&
                         abs(item.dateTaken - representative.dateTaken) <= timeMinutes * 60_000L)
-                val samePlace = distanceMeters <= 0 || distanceMeters(item, representative) <= distanceMeters
+                val samePlace = distanceMeters <= 0 || passesLocation(item, representative, distanceMeters, allowMissingLocation)
                 sameTime && samePlace && similarity(hash, hashes[representative.uri.toString()] ?: 0L) >= threshold
             }
             if (match != null) {
@@ -119,9 +121,24 @@ class SimilarityDetector(private val context: Context) {
         return 6_371_000.0 * 2 * kotlin.math.asin(sqrt(h))
     }
 
+    private fun passesLocation(a: MediaItem, b: MediaItem, limit: Int, allowMissingLocation: Boolean): Boolean {
+        val first = locationOf(a)
+        val second = locationOf(b)
+        if (!allowMissingLocation && (first == null || second == null)) return false
+        return first == null || second == null || distanceMeters(a, b) <= limit
+    }
+
     private fun locationOf(item: MediaItem): Pair<Double, Double>? {
         val key = item.uri.toString()
         if (locationCache.containsKey(key)) return locationCache[key]
+        // GPS is persisted together with the hash, so cached photos do not
+        // need to reopen the original file during every similarity scan.
+        hashCache.getCachedLocation(item)?.let { cached ->
+            if (cached.resolved) {
+                locationCache[key] = cached.coordinates
+                return cached.coordinates
+            }
+        }
         // MediaStore 对无定位照片常返回 0.0/0.0，不能把它当成真实坐标。
         val itemLatitude = item.latitude
         val itemLongitude = item.longitude
