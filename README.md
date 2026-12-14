@@ -53,16 +53,22 @@
 
 ## 从源码构建
 
-准备 JDK 17、Android SDK Platform 36 和 Build Tools 36.0.0。仓库未包含 Gradle Wrapper，请在本机安装 Gradle 8.14，并确保能在终端运行 `gradle` 和 `keytool`。通过 Android Studio 配置 SDK 路径，或设置环境变量 `ANDROID_HOME`。
+准备 JDK 17、Android SDK Platform 36 和 Build Tools 36.0.0。通过 Android Studio 配置 SDK 路径，或设置环境变量 `ANDROID_HOME`。仓库自带 Gradle Wrapper，首次构建时会自动下载 Gradle 8.14 并校验 SHA-256，无需单独安装 Gradle。
 
 在项目根目录执行以下命令。调试签名使用项目根目录下的 `qcleaner-debug.keystore`。如果已有该文件，跳过生成步骤。
 
 ```sh
 keytool -genkeypair -keystore qcleaner-debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-gradle :app:assembleDebug
 ```
 
-生成的 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。连接已开启 USB 调试的设备后，也可以运行 `gradle :app:installDebug` 直接安装。上述密钥仅供本地调试使用。
+选择对应平台的命令构建调试版。若已连接开启 USB 调试的设备，也可以直接运行安装命令。
+
+| 平台 | 构建 APK | 构建并安装 |
+| --- | --- | --- |
+| Windows PowerShell | `.\gradlew.bat :app:assembleDebug` | `.\gradlew.bat :app:installDebug` |
+| macOS / Linux | `./gradlew :app:assembleDebug` | `./gradlew :app:installDebug` |
+
+生成的 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。上述密钥仅供本地调试使用。
 
 ## 源码导览
 
