@@ -3,7 +3,9 @@ package com.ayaclean
 import android.Manifest
 import android.app.Activity
 import android.app.Dialog
-import android.app.DatePickerDialog
+import java.time.Instant
+import java.time.YearMonth
+import java.time.ZoneId
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.animation.AnimatorListenerAdapter
@@ -139,6 +141,8 @@ class MainActivity : Activity() {
     private var albumWindowOldestDate = Long.MIN_VALUE
     private var albumWindowNewestDate = Long.MIN_VALUE
     private var albumUserTouching = false
+    private var albumHeaderTime: Long? = null
+    private var albumDatePinned = false
     private var albumSession = 0
     private var albumTargetUri: String? = null
     private var albumHighlightUri: String? = null
@@ -444,12 +448,14 @@ class MainActivity : Activity() {
             val trash = trashStore.load()
             var albumId = selectedAlbumId
             var albumName = selectedAlbumName
-            var latest = repository.queryImages(bucketId = albumId)
+            val mediaSnapshot = repository.queryImages(bucketId = null)
+            hashCache.pruneToUris(mediaSnapshot.mapTo(HashSet()) { it.uri.toString() })
+            var latest = mediaSnapshot.filter { albumId == null || it.bucketId == albumId }
                 .filterNot { it.uri.toString() in trash }
             if (albumId != null && latest.isEmpty()) {
                 albumId = null
                 albumName = "全部照片"
-                latest = repository.queryImages(bucketId = null)
+                latest = mediaSnapshot
                     .filterNot { it.uri.toString() in trash }
             }
             runOnUiThread {
@@ -628,6 +634,8 @@ class MainActivity : Activity() {
     }
 
     private fun invalidateAlbumCache() {
+        albumHeaderTime = null
+        albumDatePinned = false
         albumView = null
         albumGrid = null
         albumScroll = null
@@ -755,7 +763,7 @@ class MainActivity : Activity() {
         val notification = NotificationCompat.Builder(this, cacheNotificationChannel)
             .setSmallIcon(R.drawable.ic_similarity)
             .setContentTitle("AyaClean 正在构建缓存")
-            .setContentText("$done/$total · $percent%")
+            .setContentText("$done/${total}张 $percent%")
             .setProgress(total, done, false)
             .setOngoing(true)
             .setAutoCancel(false)
@@ -1654,32 +1662,117 @@ class MainActivity : Activity() {
     }
 
     private fun showAlbumDatePicker() {
-        val validDates = allAlbumPhotos.map { it.dateTaken }.filter { it >= 946684800000L }
-        if (validDates.isEmpty()) {
+        val zone = ZoneId.systemDefault()
+        val trash = trashStore.load()
+        val current = photos.getOrNull(currentIndex)?.uri
+        val dates = sortedMapOf<YearMonth, MutableMap<Int, Long>>()
+        var initial: java.time.LocalDate? = null
+        for (photo in allAlbumPhotos) {
+            if (photo.dateTaken < 946684800000L || photo.uri.toString() in trash) continue
+            val day = Instant.ofEpochMilli(photo.dateTaken).atZone(zone).toLocalDate()
+            dates.getOrPut(YearMonth.from(day)) { mutableMapOf() }
+                .putIfAbsent(day.dayOfMonth, photo.dateTaken)
+            if (photo.uri == current) initial = day
+        }
+        if (dates.isEmpty()) {
             showToast("当前相册没有可用日期")
             return
         }
-        val minDate = validDates.minOrNull() ?: return
-        val maxDate = validDates.maxOrNull() ?: return
-        val initial = allAlbumPhotos.firstOrNull { it.uri == photos.getOrNull(currentIndex)?.uri }
-            ?.dateTaken?.takeIf { it >= 946684800000L } ?: maxDate
-        val initialCalendar = Calendar.getInstance().apply { timeInMillis = initial }
-        DatePickerDialog(
-            this,
-            { _, year, month, dayOfMonth ->
-                val selected = Calendar.getInstance().apply {
-                    set(year, month, dayOfMonth, 12, 0, 0)
-                    set(Calendar.MILLISECOND, 0)
-                }.timeInMillis
-                jumpAlbumToDate(selected)
-            },
-            initialCalendar.get(Calendar.YEAR),
-            initialCalendar.get(Calendar.MONTH),
-            initialCalendar.get(Calendar.DAY_OF_MONTH)
-        ).apply {
-            datePicker.minDate = minDate
-            datePicker.maxDate = maxDate
-        }.show()
+        val months = dates.keys.toList()
+        val years = months.map { it.year }.distinct()
+        val shown = albumHeaderTime?.let { Instant.ofEpochMilli(it).atZone(zone).toLocalDate() }
+        val selected = shown?.takeIf { dates[YearMonth.from(it)]?.containsKey(it.dayOfMonth) == true }
+            ?: initial ?: months.last().let { it.atDay(dates.getValue(it).keys.max()) }
+        var month = YearMonth.from(selected)
+        val accent = getColor(R.color.qcleaner_accent)
+        val muted = android.graphics.Color.rgb(116, 116, 123)
+        fun pixels(dp: Int) = (dp * resources.displayMetrics.density).toInt()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pixels(10), pixels(16), pixels(10), 0)
+        }
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setView(ScrollView(this).apply { addView(panel) })
+            .setNegativeButton("取消", null).create()
+
+        fun row() = LinearLayout(this).also { panel.addView(it) }
+        fun LinearLayout.cell(label: String, weight: Float = 1f, size: Float = 16f) =
+            TextView(context).also {
+                it.text = label
+                it.textSize = size
+                it.gravity = android.view.Gravity.CENTER
+                it.setTextColor(muted)
+                it.isEnabled = false
+                addView(it, LinearLayout.LayoutParams(0, pixels(44), weight))
+            }
+        fun TextView.action(color: Int, block: () -> Unit) {
+            isEnabled = true
+            isFocusable = true
+            setTextColor(color)
+            setBackgroundResource(android.R.drawable.list_selector_background)
+            setOnClickListener { block() }
+        }
+        fun render() {
+            panel.removeAllViews()
+            val index = months.indexOf(month)
+            val yearIndex = years.indexOf(month.year)
+            fun inYear(year: Int?) = months.filter { it.year == year }
+                .minByOrNull { kotlin.math.abs(it.monthValue - month.monthValue) }
+            row().apply {
+                fun arrow(label: String, description: String, target: YearMonth?) {
+                    cell(label, size = 25f).apply {
+                        contentDescription = description
+                        if (target != null) action(accent) {
+                            month = target
+                            render()
+                        }
+                    }
+                }
+                arrow("‹", "上一年", inYear(years.getOrNull(yearIndex - 1)))
+                cell("${month.year}年", 2.2f).action(android.graphics.Color.WHITE) {
+                    MaterialAlertDialogBuilder(this@MainActivity)
+                        .setTitle("选择年份")
+                        .setItems(years.map { "${it}年" }.toTypedArray()) { _, i ->
+                            month = inYear(years[i]) ?: month
+                            render()
+                        }.show()
+                }
+                arrow("›", "下一年", inYear(years.getOrNull(yearIndex + 1)))
+                arrow("‹", "上一月", months.getOrNull(index - 1))
+                cell("${month.monthValue}月", 1.6f).apply {
+                    isEnabled = true
+                    setTextColor(android.graphics.Color.WHITE)
+                }
+                arrow("›", "下一月", months.getOrNull(index + 1))
+            }
+            row().apply { "一二三四五六日".forEach { cell(it.toString(), size = 13f).setTextColor(0xffbcbcc4.toInt()) } }
+            val offset = month.atDay(1).dayOfWeek.value - 1
+            val days = dates.getValue(month)
+            repeat(6) { week ->
+                row().apply {
+                    repeat(7) { column ->
+                        val day = week * 7 + column - offset + 1
+                        if (day in 1..month.lengthOfMonth()) {
+                            val date = month.atDay(day)
+                            val time = days[day]
+                            cell(day.toString()).apply {
+                                contentDescription = "${month.year}年${month.monthValue}月${day}日"
+                                if (time != null) action(if (date == selected) accent else android.graphics.Color.WHITE) {
+                                    dialog.dismiss()
+                                    albumRecycler?.stopScroll()
+                                    albumDatePinned = true
+                                    showAlbumHeaderTime(time)
+                                    jumpAlbumToDate(time)
+                                }
+                            }
+                        } else cell("")
+                    }
+                }
+            }
+        }
+        render()
+        dialog.show()
+        tintMaterialDialogButtons(dialog)
     }
 
     private fun jumpAlbumToDate(selectedDate: Long) {
@@ -1744,6 +1837,10 @@ class MainActivity : Activity() {
 
     private fun renderAlbum() {
         val enteringAlbumFromAnotherTab = mode != Mode.ALBUM
+        if (enteringAlbumFromAnotherTab) {
+            albumDatePinned = false
+            albumHeaderTime = null
+        }
         mode = Mode.ALBUM
         // Tab 切换不会一定收到 ScrollView 的 ACTION_UP，避免旧页面把
         // 缩略图队列永久留在“用户仍在滑动”状态。
@@ -1881,6 +1978,11 @@ class MainActivity : Activity() {
             }
 
             override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                if (rv === albumRecycler && newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                    if (albumDatePinned) albumTargetUri = null
+                    albumDatePinned = false
+                    updateAlbumDate(rv.computeVerticalScrollOffset())
+                }
                 albumUserTouching = newState != RecyclerView.SCROLL_STATE_IDLE
                 if (newState == RecyclerView.SCROLL_STATE_IDLE) {
                     rv.post { maybeLoadAlbumEdge(session) }
@@ -2832,13 +2934,14 @@ class MainActivity : Activity() {
             // 等 RecyclerView 完成首轮测量后再定位，并定位到目标所在行，
             // 确保该行紧贴标题栏下方，而不是把单元格放在视口中间。
             recycler.post {
-                if (albumRecycler === recycler && mode == Mode.ALBUM) {
+                if (albumRecycler === recycler && mode == Mode.ALBUM && albumTargetUri == targetUri) {
                     recycler.stopScroll()
                     val layoutManager = recycler.layoutManager as? GridLayoutManager
                     layoutManager?.scrollToPositionWithOffset(rowStart, recycler.paddingTop)
                     // 再按实际 child.top 校正一次，避免首次布局或分页插入时
                     // LayoutManager 的 pending scroll 被覆盖。
                     recycler.post {
+                        if (albumTargetUri != targetUri || albumRecycler !== recycler) return@post
                         val row = layoutManager?.findViewByPosition(rowStart)
                         if (row != null) {
                             recycler.scrollBy(0, row.top - recycler.paddingTop)
@@ -2889,14 +2992,16 @@ class MainActivity : Activity() {
     }
 
     private fun updateAlbumDate(scrollY: Int) {
-        if (albumSelectionMode) return
+        if (albumSelectionMode || mode != Mode.ALBUM || similarityMode) return
+        if (albumDatePinned) {
+            albumHeaderTime?.let { showAlbumHeaderTime(it) }
+            return
+        }
         albumRecycler?.let { recycler ->
             val position = (recycler.layoutManager as? GridLayoutManager)?.findFirstVisibleItemPosition()
                 ?: RecyclerView.NO_POSITION
             val dateTaken = albumItems.getOrNull(position)?.dateTaken ?: return
-            subtitle.text = if (dateTaken > 0) {
-                SimpleDateFormat("yyyy年MM月dd日", Locale.getDefault()).format(Date(dateTaken))
-            } else "日期未知"
+            showAlbumHeaderTime(dateTaken)
             return
         }
         val grid = albumGrid ?: return
@@ -2904,6 +3009,11 @@ class MainActivity : Activity() {
             grid.getChildAt(index).bottom > scrollY
         } ?: return
         val dateTaken = albumItems.getOrNull(visibleIndex)?.dateTaken ?: return
+        showAlbumHeaderTime(dateTaken)
+    }
+
+    private fun showAlbumHeaderTime(dateTaken: Long) {
+        albumHeaderTime = dateTaken
         subtitle.text = if (dateTaken > 0) {
             SimpleDateFormat("yyyy年MM月dd日", Locale.getDefault()).format(Date(dateTaken))
         } else {
@@ -3593,7 +3703,7 @@ class MainActivity : Activity() {
     private fun renderTrashContent(pending: List<MediaItem>) {
         headerLoading.visibility = View.GONE
         content.removeAllViews()
-        subtitle.text = "${pending.size} 张 · ${formatBytes(pending.sumOf { it.sizeBytes })}"
+        subtitle.text = "${pending.size} 张  ${formatBytes(pending.sumOf { it.sizeBytes })}"
 
         if (pending.isEmpty()) {
             val prefs = getPreferences(MODE_PRIVATE)
@@ -3639,7 +3749,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateTrashSummary(items: List<MediaItem>) {
-        subtitle.text = "${items.size} 张 · ${formatBytes(items.sumOf { it.sizeBytes })}"
+        subtitle.text = "${items.size} 张  ${formatBytes(items.sumOf { it.sizeBytes })}"
     }
 
     private fun animateTrashRowOut(row: View, onEnd: () -> Unit) {

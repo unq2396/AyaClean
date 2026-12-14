@@ -122,7 +122,7 @@ class CacheBuildForegroundService : Service() {
             .putBoolean("cache_build_active", true).putInt("cache_build_total", total)
             .putInt("cache_build_done", done).apply()
         getSystemService(NotificationManager::class.java).notify(
-            NOTIFICATION_ID, buildNotification("$done/$total · $percent%", done, total)
+            NOTIFICATION_ID, buildNotification("$done/${total}张 $percent%", done, total)
         )
     }
 

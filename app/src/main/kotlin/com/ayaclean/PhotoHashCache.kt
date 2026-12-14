@@ -143,6 +143,26 @@ class PhotoHashCache(context: Context) : SQLiteOpenHelper(context, "photo_hash_c
         writableDatabase.delete("photo_exif_date", "uri = ?", arrayOf(uri.toString()))
     }
 
+    /** Remove rows whose media URI is no longer present in the current MediaStore snapshot. */
+    fun pruneToUris(activeUris: Set<String>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (activeUris.isEmpty()) {
+                db.delete("photo_hash", null, null)
+                db.delete("photo_exif_date", null, null)
+            } else {
+                val placeholders = activeUris.joinToString(",") { "?" }
+                val args = activeUris.toTypedArray()
+                db.delete("photo_hash", "uri NOT IN ($placeholders)", args)
+                db.delete("photo_exif_date", "uri NOT IN ($placeholders)", args)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun clearAll() {
         writableDatabase.delete("photo_hash", null, null)
         writableDatabase.delete("photo_exif_date", null, null)
