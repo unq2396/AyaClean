@@ -73,3 +73,11 @@ gradle :app:assembleDebug
 | [SimilarityDetector.kt](app/src/main/kotlin/com/ayaclean/SimilarityDetector.kt) | 计算感知哈希、比较照片并分组 |
 | [PhotoHashCache.kt](app/src/main/kotlin/com/ayaclean/PhotoHashCache.kt) · [CacheBuildForegroundService.kt](app/src/main/kotlin/com/ayaclean/CacheBuildForegroundService.kt) | 存储哈希和后台构建缓存 |
 | [TrashStore.kt](app/src/main/kotlin/com/ayaclean/TrashStore.kt) | 保存待删除清单和加入时间 |
+
+## 许可证
+
+Copyright © 2026 unq2396
+
+AyaClean 的原创代码采用 [GNU 通用公共许可证第 3 版](LICENSE)（`GPL-3.0-only`）授权。你可以使用、修改和分发本项目，包括商业使用。分发修改后的程序时，请保留相关版权和许可声明，注明所做的修改，并按 GPL 第 3 版授权。分发 APK 时，请按许可证要求向接收者提供对应的完整源码。
+
+此授权也适用于 [v1.0.0 的 AyaClean 源码](https://github.com/unq2396/AyaClean/tree/v1.0.0)。第三方依赖遵循各自的许可证。
